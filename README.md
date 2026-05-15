@@ -17,7 +17,7 @@ Configuration uses `FRIDAY_*` environment variables and `~/.friday/settings.json
 
 ```bash
 bash setup.sh
-export OPENAI_API_KEY=sk-...
+export OPENAI_API_KEY=...
 ```
 
 `setup.sh` installs PortAudio via Homebrew, creates `.venv/`, and installs the Python dependencies in `requirements.txt`.
@@ -67,11 +67,13 @@ See `.cursor/rules/no-hardcoded-capabilities.mdc` for the contributing rule: new
 
 Tunable via settings or env:
 
-| Variable | Default | Purpose |
-| -------- | ------- | ------- |
-| `FRIDAY_COMPUTER_USE_MODEL` | `gpt-5.5` | Responses API model for Computer Use |
-| `FRIDAY_COMPUTER_USE_MAX_STEPS` | `20` | Max screenshot/action loop iterations |
-| `FRIDAY_COMPUTER_USE_SCREENSHOT_WIDTH` | `1280` | Downscale width for vision cost control |
+
+| Variable                               | Default   | Purpose                                 |
+| -------------------------------------- | --------- | --------------------------------------- |
+| `FRIDAY_COMPUTER_USE_MODEL`            | `gpt-5.5` | Responses API model for Computer Use    |
+| `FRIDAY_COMPUTER_USE_MAX_STEPS`        | `20`      | Max screenshot/action loop iterations   |
+| `FRIDAY_COMPUTER_USE_SCREENSHOT_WIDTH` | `1280`    | Downscale width for vision cost control |
+
 
 ## Interruption & STOP
 
