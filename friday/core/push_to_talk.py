@@ -98,11 +98,11 @@ class PushToTalkListener:
         # the listener thread runs, but no events ever reach our callbacks
         # because macOS dropped them before the event tap.
         self._events_seen = 0
-        debug_keys = (
-            os.environ.get("FRIDAY_PTT_DEBUG")
-            or os.environ.get("ARIA_PTT_DEBUG")  # pre-rename name
-            or ""
-        ).strip().lower() in {"1", "true", "yes"}
+        debug_keys = (os.environ.get("FRIDAY_PTT_DEBUG") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
 
         def _on_press(key: object) -> None:
             self._events_seen += 1

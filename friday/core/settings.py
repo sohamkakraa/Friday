@@ -29,34 +29,12 @@ from typing import Any, Callable
 LOGGER = logging.getLogger(__name__)
 
 SETTINGS_PATH = Path(
-    os.environ.get("FRIDAY_SETTINGS_PATH")
-    or os.environ.get("ARIA_SETTINGS_PATH")  # backwards-compat with the pre-rename env var
-    or Path.home() / ".friday" / "settings.json"
+    os.environ.get("FRIDAY_SETTINGS_PATH") or Path.home() / ".friday" / "settings.json"
 ).expanduser()
 
 
-def _legacy_env_name(name: str) -> str:
-    """Translate a new FRIDAY_* env var name back to its pre-rename ARIA_*
-    equivalent, so users who had values exported in their shell before the
-    rename don't silently lose them."""
-    if name.startswith("FRIDAY_"):
-        return "ARIA_" + name[len("FRIDAY_") :]
-    return name
-
-
-def _env_raw(name: str) -> str | None:
-    """Read an env var, falling back to its pre-rename ARIA_* name."""
-    raw = os.environ.get(name)
-    if raw is not None:
-        return raw
-    legacy = _legacy_env_name(name)
-    if legacy != name:
-        return os.environ.get(legacy)
-    return None
-
-
 def _env_float(name: str, default: float) -> float:
-    raw = _env_raw(name)
+    raw = os.environ.get(name)
     if not raw:
         return default
     try:
@@ -66,7 +44,7 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _env_int(name: str, default: int) -> int:
-    raw = _env_raw(name)
+    raw = os.environ.get(name)
     if not raw:
         return default
     try:
@@ -76,7 +54,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _env_str(name: str, default: str) -> str:
-    val = _env_raw(name)
+    val = os.environ.get(name)
     if val is None:
         return default
     return val.strip()
@@ -157,7 +135,7 @@ class Settings:
     # start so the model knows the user's likely city/country. Disabled by
     # default for privacy — timezone alone usually gives the right city.
     share_ip_location: bool = field(
-        default_factory=lambda: (_env_raw("FRIDAY_SHARE_IP_LOCATION") or "").strip().lower()
+        default_factory=lambda: (os.environ.get("FRIDAY_SHARE_IP_LOCATION") or "").strip().lower()
         in {"1", "true", "yes"}
     )
 
@@ -211,7 +189,9 @@ class Settings:
     # researching. Disabled by default — would otherwise spam tabs during
     # research bursts.
     mirror_search_to_browser: bool = field(
-        default_factory=lambda: (_env_raw("FRIDAY_MIRROR_SEARCH_TO_BROWSER") or "").strip().lower()
+        default_factory=lambda: (
+            os.environ.get("FRIDAY_MIRROR_SEARCH_TO_BROWSER") or ""
+        ).strip().lower()
         in {"1", "true", "yes"}
     )
 

@@ -10,9 +10,6 @@ Set `FRIDAY_SHARE_IP_LOCATION=1` to opt in to a one-shot reverse-geolocation
 lookup (best-effort, 2s timeout, no API key). Otherwise we derive the user's
 likely city from the system timezone (e.g. `Europe/Amsterdam` → Amsterdam),
 which is free, offline, and good enough for "what's the weather like here".
-
-The legacy `ARIA_SHARE_IP_LOCATION` env var name is still honoured by the
-settings store for users who had it exported from before the package rename.
 """
 
 from __future__ import annotations
@@ -92,18 +89,17 @@ def _locale_lang() -> str:
 
 def _ip_location() -> dict[str, str]:
     """Opt-in coarse geolocation via ipapi.co. Honour settings.share_ip_location
-    (toggle from the gear menu) and FRIDAY_SHARE_IP_LOCATION as a fallback
-    (the pre-rename ARIA_SHARE_IP_LOCATION is also accepted)."""
+    (toggle from the gear menu) and FRIDAY_SHARE_IP_LOCATION as a fallback."""
     try:
         from friday.core import settings as _settings  # local import to avoid cycles
 
         opt_in = bool(_settings.get().share_ip_location)
     except Exception:  # noqa: BLE001 - if settings module breaks, fall back to env
-        opt_in = (
-            os.environ.get("FRIDAY_SHARE_IP_LOCATION")
-            or os.environ.get("ARIA_SHARE_IP_LOCATION")
-            or ""
-        ).strip().lower() in {"1", "true", "yes"}
+        opt_in = (os.environ.get("FRIDAY_SHARE_IP_LOCATION") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
     if not opt_in:
         return {}
     cached = _CACHE.get("ip_location")

@@ -68,10 +68,7 @@ async def _next_relevant_event(ws: Any, timeout: float) -> dict[str, Any]:
 
 
 async def main() -> int:
-    _model_env = (
-        os.environ.get("FRIDAY_REALTIME_MODEL")
-        or os.environ.get("ARIA_REALTIME_MODEL")  # pre-rename name
-    )
+    _model_env = os.environ.get("FRIDAY_REALTIME_MODEL")
     if _model_env is not None and str(_model_env).strip():
         print(
             f"Using Realtime model: {REALTIME_MODEL!r} "
