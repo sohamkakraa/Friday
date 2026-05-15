@@ -174,7 +174,7 @@ class TranscriptWidget(QScrollArea):
         """Append a streaming delta to the active bubble for `speaker`, creating one if needed."""
         if not text:
             return
-        normalized_speaker = "user" if speaker == "user" else "aria"
+        normalized_speaker = "user" if speaker == "user" else "friday"
         if self._active_label is None or self._active_speaker != normalized_speaker:
             self._start_new_bubble(normalized_speaker)
         self._active_text += text
@@ -185,7 +185,7 @@ class TranscriptWidget(QScrollArea):
     def finalize_line(self, speaker: str | None = None) -> None:
         """Mark the active bubble as complete so the next delta starts a fresh one."""
         if speaker is not None:
-            normalized = "user" if speaker == "user" else "aria"
+            normalized = "user" if speaker == "user" else "friday"
             if self._active_speaker is not None and self._active_speaker != normalized:
                 return
         # Drop empty bubbles that never received text.
@@ -243,9 +243,9 @@ class TranscriptWidget(QScrollArea):
             bubble_bg = theme.USER_BUBBLE_BG
             bubble_border = theme.USER_BUBBLE_BORDER
         else:
-            text_color = theme.ARIA_TEXT_COLOR
-            bubble_bg = theme.ARIA_BUBBLE_BG
-            bubble_border = theme.ARIA_BUBBLE_BORDER
+            text_color = theme.FRIDAY_TEXT_COLOR
+            bubble_bg = theme.FRIDAY_BUBBLE_BG
+            bubble_border = theme.FRIDAY_BUBBLE_BORDER
 
         label = QLabel("")
         label.setWordWrap(True)

@@ -98,7 +98,11 @@ class PushToTalkListener:
         # the listener thread runs, but no events ever reach our callbacks
         # because macOS dropped them before the event tap.
         self._events_seen = 0
-        debug_keys = (os.environ.get("ARIA_PTT_DEBUG") or "").strip().lower() in {"1", "true", "yes"}
+        debug_keys = (
+            os.environ.get("FRIDAY_PTT_DEBUG")
+            or os.environ.get("ARIA_PTT_DEBUG")  # pre-rename name
+            or ""
+        ).strip().lower() in {"1", "true", "yes"}
 
         def _on_press(key: object) -> None:
             self._events_seen += 1
@@ -141,7 +145,7 @@ class PushToTalkListener:
         LOGGER.info(
             "Push-to-talk listener started on key %s. If F-row keys don't work, "
             "either enable 'Use F1, F2… as standard function keys' in System "
-            "Settings → Keyboard, or set ARIA_PUSH_TO_TALK_KEY=right_option "
+            "Settings → Keyboard, or set FRIDAY_PUSH_TO_TALK_KEY=right_option "
             "(or another non-F-row key from %s).",
             self.hotkey,
             sorted(SUPPORTED_HOTKEYS),
@@ -159,7 +163,7 @@ class PushToTalkListener:
                     "& Security → Input Monitoring (drag the Python binary "
                     "shown in `which python3` or your terminal app into the "
                     "list and enable the toggle), then restart Friday. Set "
-                    "ARIA_PTT_DEBUG=1 to log every key event for diagnosis."
+                    "FRIDAY_PTT_DEBUG=1 to log every key event for diagnosis."
                 )
 
         threading.Thread(target=_diagnostic, daemon=True).start()

@@ -3,7 +3,7 @@
 A single source of truth for every knob the user can tune from the in-overlay
 settings dialog. Values flow:
 
-    env vars (first load defaults)  →  ~/.aria/settings.json (persisted overrides)
+    env vars (first load defaults)  →  ~/.friday/settings.json (persisted overrides)
                                     →  Settings instance (live, in-memory)
                                     →  consumers (realtime_client, cost_tracker)
 
@@ -29,13 +29,34 @@ from typing import Any, Callable
 LOGGER = logging.getLogger(__name__)
 
 SETTINGS_PATH = Path(
-    os.environ.get("ARIA_SETTINGS_PATH")
-    or Path.home() / ".aria" / "settings.json"
+    os.environ.get("FRIDAY_SETTINGS_PATH")
+    or os.environ.get("ARIA_SETTINGS_PATH")  # backwards-compat with the pre-rename env var
+    or Path.home() / ".friday" / "settings.json"
 ).expanduser()
 
 
-def _env_float(name: str, default: float) -> float:
+def _legacy_env_name(name: str) -> str:
+    """Translate a new FRIDAY_* env var name back to its pre-rename ARIA_*
+    equivalent, so users who had values exported in their shell before the
+    rename don't silently lose them."""
+    if name.startswith("FRIDAY_"):
+        return "ARIA_" + name[len("FRIDAY_") :]
+    return name
+
+
+def _env_raw(name: str) -> str | None:
+    """Read an env var, falling back to its pre-rename ARIA_* name."""
     raw = os.environ.get(name)
+    if raw is not None:
+        return raw
+    legacy = _legacy_env_name(name)
+    if legacy != name:
+        return os.environ.get(legacy)
+    return None
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = _env_raw(name)
     if not raw:
         return default
     try:
@@ -45,7 +66,7 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
+    raw = _env_raw(name)
     if not raw:
         return default
     try:
@@ -55,7 +76,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _env_str(name: str, default: str) -> str:
-    val = os.environ.get(name)
+    val = _env_raw(name)
     if val is None:
         return default
     return val.strip()
@@ -67,68 +88,68 @@ class Settings:
 
     # --- Models (changing the conversational model needs a reconnect) --------
     realtime_model: str = field(
-        default_factory=lambda: _env_str("ARIA_REALTIME_MODEL", "gpt-realtime-2")
+        default_factory=lambda: _env_str("FRIDAY_REALTIME_MODEL", "gpt-realtime-2")
     )
     transcription_model: str = field(
         default_factory=lambda: _env_str(
-            "ARIA_INPUT_TRANSCRIPTION_MODEL", "gpt-realtime-whisper"
+            "FRIDAY_INPUT_TRANSCRIPTION_MODEL", "gpt-realtime-whisper"
         )
     )
     transcription_language: str = field(
-        default_factory=lambda: _env_str("ARIA_TRANSCRIPTION_LANGUAGE", "en")
+        default_factory=lambda: _env_str("FRIDAY_TRANSCRIPTION_LANGUAGE", "en")
     )
-    voice: str = field(default_factory=lambda: _env_str("ARIA_REALTIME_VOICE", "alloy"))
+    voice: str = field(default_factory=lambda: _env_str("FRIDAY_REALTIME_VOICE", "alloy"))
 
     # --- Voice activity detection -------------------------------------------
-    vad_type: str = field(default_factory=lambda: _env_str("ARIA_VAD_TYPE", "server_vad"))
+    vad_type: str = field(default_factory=lambda: _env_str("FRIDAY_VAD_TYPE", "server_vad"))
     vad_threshold: float = field(
-        default_factory=lambda: _env_float("ARIA_VAD_THRESHOLD", 0.8)
+        default_factory=lambda: _env_float("FRIDAY_VAD_THRESHOLD", 0.8)
     )
     vad_prefix_padding_ms: int = field(
-        default_factory=lambda: _env_int("ARIA_VAD_PREFIX_PADDING_MS", 300)
+        default_factory=lambda: _env_int("FRIDAY_VAD_PREFIX_PADDING_MS", 300)
     )
     vad_silence_duration_ms: int = field(
-        default_factory=lambda: _env_int("ARIA_VAD_SILENCE_DURATION_MS", 800)
+        default_factory=lambda: _env_int("FRIDAY_VAD_SILENCE_DURATION_MS", 800)
     )
     vad_eagerness: str = field(
-        default_factory=lambda: _env_str("ARIA_VAD_EAGERNESS", "medium")
+        default_factory=lambda: _env_str("FRIDAY_VAD_EAGERNESS", "medium")
     )
 
     # --- Pricing (USD per 1M tokens for the realtime model; whisper per sec) --
     price_audio_in: float = field(
-        default_factory=lambda: _env_float("ARIA_PRICE_AUDIO_IN", 32.00)
+        default_factory=lambda: _env_float("FRIDAY_PRICE_AUDIO_IN", 32.00)
     )
     price_audio_out: float = field(
-        default_factory=lambda: _env_float("ARIA_PRICE_AUDIO_OUT", 64.00)
+        default_factory=lambda: _env_float("FRIDAY_PRICE_AUDIO_OUT", 64.00)
     )
     price_audio_in_cached: float = field(
-        default_factory=lambda: _env_float("ARIA_PRICE_AUDIO_IN_CACHED", 0.40)
+        default_factory=lambda: _env_float("FRIDAY_PRICE_AUDIO_IN_CACHED", 0.40)
     )
     price_text_in: float = field(
-        default_factory=lambda: _env_float("ARIA_PRICE_TEXT_IN", 4.00)
+        default_factory=lambda: _env_float("FRIDAY_PRICE_TEXT_IN", 4.00)
     )
     price_text_out: float = field(
-        default_factory=lambda: _env_float("ARIA_PRICE_TEXT_OUT", 24.00)
+        default_factory=lambda: _env_float("FRIDAY_PRICE_TEXT_OUT", 24.00)
     )
     price_text_in_cached: float = field(
-        default_factory=lambda: _env_float("ARIA_PRICE_TEXT_IN_CACHED", 0.40)
+        default_factory=lambda: _env_float("FRIDAY_PRICE_TEXT_IN_CACHED", 0.40)
     )
     price_whisper_per_second: float = field(
         default_factory=lambda: _env_float(
-            "ARIA_PRICE_WHISPER_PER_SECOND", 0.017 / 60.0
+            "FRIDAY_PRICE_WHISPER_PER_SECOND", 0.017 / 60.0
         )
     )
     # Computer Use pricing — Responses API for `delegate_ui_task`. Defaults
     # target the `gpt-5.5` + `computer` tool tier; override per-org if needed.
     # Units: USD per 1M tokens.
     price_computer_use_in: float = field(
-        default_factory=lambda: _env_float("ARIA_PRICE_COMPUTER_USE_IN", 1.25)
+        default_factory=lambda: _env_float("FRIDAY_PRICE_COMPUTER_USE_IN", 1.25)
     )
     price_computer_use_out: float = field(
-        default_factory=lambda: _env_float("ARIA_PRICE_COMPUTER_USE_OUT", 10.00)
+        default_factory=lambda: _env_float("FRIDAY_PRICE_COMPUTER_USE_OUT", 10.00)
     )
     audio_tokens_per_second: float = field(
-        default_factory=lambda: _env_float("ARIA_AUDIO_TOKENS_PER_SECOND", 50.0)
+        default_factory=lambda: _env_float("FRIDAY_AUDIO_TOKENS_PER_SECOND", 50.0)
     )
 
     # --- Runtime context preferences ----------------------------------------
@@ -136,7 +157,7 @@ class Settings:
     # start so the model knows the user's likely city/country. Disabled by
     # default for privacy — timezone alone usually gives the right city.
     share_ip_location: bool = field(
-        default_factory=lambda: (os.environ.get("ARIA_SHARE_IP_LOCATION") or "").strip().lower()
+        default_factory=lambda: (_env_raw("FRIDAY_SHARE_IP_LOCATION") or "").strip().lower()
         in {"1", "true", "yes"}
     )
 
@@ -146,13 +167,13 @@ class Settings:
     # that this process executes on the real Mac desktop. These knobs are
     # task-agnostic — they tune speed/cost/fidelity, not what gets driven.
     computer_use_model: str = field(
-        default_factory=lambda: _env_str("ARIA_COMPUTER_USE_MODEL", "gpt-5.5")
+        default_factory=lambda: _env_str("FRIDAY_COMPUTER_USE_MODEL", "gpt-5.5")
     )
     computer_use_max_steps: int = field(
-        default_factory=lambda: _env_int("ARIA_COMPUTER_USE_MAX_STEPS", 20)
+        default_factory=lambda: _env_int("FRIDAY_COMPUTER_USE_MAX_STEPS", 20)
     )
     computer_use_screenshot_width: int = field(
-        default_factory=lambda: _env_int("ARIA_COMPUTER_USE_SCREENSHOT_WIDTH", 1280)
+        default_factory=lambda: _env_int("FRIDAY_COMPUTER_USE_SCREENSHOT_WIDTH", 1280)
     )
 
     # --- Push-to-talk -------------------------------------------------------
@@ -167,7 +188,7 @@ class Settings:
     # if you pick one, also enable "Use F1, F2… as standard function keys"
     # in System Settings → Keyboard and make sure no app has claimed it.
     push_to_talk_key: str = field(
-        default_factory=lambda: _env_str("ARIA_PUSH_TO_TALK_KEY", "right_option")
+        default_factory=lambda: _env_str("FRIDAY_PUSH_TO_TALK_KEY", "right_option")
     )
 
     # --- Self-echo suppression ----------------------------------------------
@@ -178,13 +199,10 @@ class Settings:
     #
     # While Friday is playing audio AND for `echo_suppression_tail_ms` after
     # the last played sample, mic chunks are dropped before being sent to the
-    # API. Trade-off: real barge-in (the user interrupting Friday mid-sentence)
-    # is disabled while the gate is closed.
-    #
-    # Set to 0 if you have headphones, an external mic with hardware AEC, or
-    # an OS-level AEC virtual device — then full duplex works as before.
+    # API. Default 0 so voice barge-in works (server VAD + interrupt_response).
+    # Raise to ~300 if Friday keeps interrupting itself through laptop speakers.
     echo_suppression_tail_ms: int = field(
-        default_factory=lambda: _env_int("ARIA_ECHO_SUPPRESSION_TAIL_MS", 300)
+        default_factory=lambda: _env_int("FRIDAY_ECHO_SUPPRESSION_TAIL_MS", 0)
     )
 
     # --- Browser mirroring --------------------------------------------------
@@ -193,7 +211,7 @@ class Settings:
     # researching. Disabled by default — would otherwise spam tabs during
     # research bursts.
     mirror_search_to_browser: bool = field(
-        default_factory=lambda: (os.environ.get("ARIA_MIRROR_SEARCH_TO_BROWSER") or "").strip().lower()
+        default_factory=lambda: (_env_raw("FRIDAY_MIRROR_SEARCH_TO_BROWSER") or "").strip().lower()
         in {"1", "true", "yes"}
     )
 

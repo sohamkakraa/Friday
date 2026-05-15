@@ -1,6 +1,6 @@
 """Floating settings dialog for Friday.
 
-Mutates `aria.core.settings.STORE` through the public `update()` API. Anything
+Mutates `friday.core.settings.STORE` through the public `update()` API. Anything
 that requires a live `session.update` (VAD knobs, transcription model, voice)
 is applied on click; the conversational model change shows a hint that a
 reconnect is needed.
@@ -34,8 +34,8 @@ except ModuleNotFoundError:  # pragma: no cover - headless CI fallback
     QDialog = object  # type: ignore[assignment, misc]
     pyqtSignal = None  # type: ignore[assignment]
 
-from aria.core import settings as _settings
-from aria.ui import theme
+from friday.core import settings as _settings
+from friday.ui import theme
 
 LOGGER = logging.getLogger(__name__)
 
@@ -65,7 +65,7 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Friday settings")
-        self.setObjectName("ariaSettingsDialog")
+        self.setObjectName("fridaySettingsDialog")
         self.setModal(False)
         self.setMinimumWidth(440)
         self._build()
@@ -80,7 +80,7 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
         root.setSpacing(12)
 
         title = QLabel("Settings")
-        title.setObjectName("ariaSettingsTitle")
+        title.setObjectName("fridaySettingsTitle")
         root.addWidget(title)
 
         tabs = QTabWidget()
@@ -93,7 +93,7 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
         self.reconnect_hint = QLabel(
             "Changing the conversational model requires restarting Friday."
         )
-        self.reconnect_hint.setObjectName("ariaReconnectHint")
+        self.reconnect_hint.setObjectName("fridayReconnectHint")
         self.reconnect_hint.setWordWrap(True)
         self.reconnect_hint.setVisible(False)
         root.addWidget(self.reconnect_hint)
@@ -108,7 +108,7 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
         cancel_btn.clicked.connect(self.reject)
         button_row.addWidget(cancel_btn)
         apply_btn = QPushButton("Apply")
-        apply_btn.setObjectName("ariaApplyButton")
+        apply_btn.setObjectName("fridayApplyButton")
         apply_btn.setDefault(True)
         apply_btn.clicked.connect(self._on_apply)
         button_row.addWidget(apply_btn)
@@ -223,7 +223,7 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
             "meter only — it does not change what OpenAI bills you."
         )
         note.setWordWrap(True)
-        note.setObjectName("ariaPricingNote")
+        note.setObjectName("fridayPricingNote")
         form.addRow(note)
 
         def _make_price_spin(maximum: float, decimals: int = 2) -> QDoubleSpinBox:
@@ -359,7 +359,7 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
     def _on_reset(self) -> None:
         # Build a fresh Settings() (env-driven defaults) and push every value
         # back into the store so we go through normal subscriber + persistence.
-        from aria.core.settings import Settings
+        from friday.core.settings import Settings
 
         defaults = Settings()
         defaults_dict = {
@@ -395,13 +395,13 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
     def _apply_styles(self) -> None:
         self.setStyleSheet(
             f"""
-            QDialog#ariaSettingsDialog {{
+            QDialog#fridaySettingsDialog {{
                 background: {theme.BG_COLOR};
-                color: {theme.ARIA_TEXT_COLOR};
+                color: {theme.FRIDAY_TEXT_COLOR};
                 font-family: {theme.FONT_UI};
                 font-size: {theme.FONT_SIZE_MD}px;
             }}
-            QLabel#ariaSettingsTitle {{
+            QLabel#fridaySettingsTitle {{
                 font-family: {theme.FONT_MONO};
                 font-size: {theme.FONT_SIZE_LG}px;
                 font-weight: 600;
@@ -409,7 +409,7 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
                 color: rgba(255,255,255,0.85);
                 padding-bottom: 4px;
             }}
-            QLabel#ariaReconnectHint {{
+            QLabel#fridayReconnectHint {{
                 color: #f8c97b;
                 background: rgba(248,201,123,0.08);
                 border: 1px solid rgba(248,201,123,0.30);
@@ -417,7 +417,7 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
                 padding: 6px 10px;
                 font-size: {theme.FONT_SIZE_SM}px;
             }}
-            QLabel#ariaPricingNote {{
+            QLabel#fridayPricingNote {{
                 color: rgba(255,255,255,0.55);
                 font-size: {theme.FONT_SIZE_SM}px;
             }}
@@ -438,7 +438,7 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
                 border-top-right-radius: 6px;
             }}
             QTabBar::tab:selected {{
-                color: {theme.ARIA_TEXT_COLOR};
+                color: {theme.FRIDAY_TEXT_COLOR};
                 background: rgba(255,255,255,0.04);
                 border-color: {theme.BORDER_COLOR};
                 border-bottom-color: rgba(255,255,255,0.02);
@@ -446,7 +446,7 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
             QLabel {{ color: rgba(255,255,255,0.78); }}
             QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit {{
                 background: rgba(255,255,255,0.05);
-                color: {theme.ARIA_TEXT_COLOR};
+                color: {theme.FRIDAY_TEXT_COLOR};
                 border: 1px solid {theme.BORDER_COLOR};
                 border-radius: 6px;
                 padding: 3px 8px;
@@ -458,26 +458,26 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
             }}
             QComboBox QAbstractItemView {{
                 background: {theme.BG_COLOR};
-                color: {theme.ARIA_TEXT_COLOR};
+                color: {theme.FRIDAY_TEXT_COLOR};
                 selection-background-color: rgba(120,160,255,0.30);
                 border: 1px solid {theme.BORDER_COLOR};
             }}
             QPushButton {{
                 background: rgba(255,255,255,0.05);
-                color: {theme.ARIA_TEXT_COLOR};
+                color: {theme.FRIDAY_TEXT_COLOR};
                 border: 1px solid {theme.BORDER_COLOR};
                 border-radius: 6px;
                 padding: 6px 14px;
                 font-family: {theme.FONT_UI};
             }}
             QPushButton:hover {{ background: rgba(255,255,255,0.10); }}
-            QPushButton#ariaApplyButton {{
+            QPushButton#fridayApplyButton {{
                 background: rgba(120,160,255,0.20);
                 border-color: rgba(120,160,255,0.50);
-                color: {theme.ARIA_TEXT_COLOR};
+                color: {theme.FRIDAY_TEXT_COLOR};
                 font-weight: 600;
             }}
-            QPushButton#ariaApplyButton:hover {{
+            QPushButton#fridayApplyButton:hover {{
                 background: rgba(120,160,255,0.32);
             }}
             """

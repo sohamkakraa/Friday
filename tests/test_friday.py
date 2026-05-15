@@ -106,8 +106,8 @@ class TestRunner:
 
 
 def test_syntax_compile() -> None:
-    files = sorted((ROOT / "aria").rglob("*.py"))
-    assert files, "No Python files found under aria/."
+    files = sorted((ROOT / "friday").rglob("*.py"))
+    assert files, "No Python files found under friday/."
     print("Python files checked:")
     for path in files:
         rel = path.relative_to(ROOT)
@@ -125,9 +125,9 @@ def test_syntax_compile() -> None:
 
 
 def test_tool_layer() -> None:
-    from aria.tools.filesystem import find_files, get_current_datetime as fs_get_current_datetime, list_files
-    from aria.tools.system import get_current_datetime, run_shell_command
-    from aria.tools.web_search import search_web
+    from friday.tools.filesystem import find_files, get_current_datetime as fs_get_current_datetime, list_files
+    from friday.tools.system import get_current_datetime, run_shell_command
+    from friday.tools.web_search import search_web
 
     result = list_files(path="/tmp", pattern="*")
     assert isinstance(result, str) and len(result) > 0, "list_files failed"
@@ -159,9 +159,17 @@ def test_tool_layer() -> None:
 
 
 async def websocket_check() -> bool:
-    from aria.core.realtime_client import REALTIME_URL
+    from friday.core.realtime_client import (
+        REALTIME_SAMPLE_RATE,
+        REALTIME_URL,
+        realtime_connect_headers,
+    )
 
-    headers = {"OpenAI-Beta": "realtime=v1"}
+    # GA Realtime endpoint no longer accepts the `OpenAI-Beta: realtime=v1`
+    # header (it was only valid for the beta endpoint). Use the same auth-
+    # carrying headers `RealtimeClient` uses in production so this test
+    # actually mirrors the live connect path.
+    headers = realtime_connect_headers()
 
     async with websockets.connect(REALTIME_URL, additional_headers=headers, open_timeout=15) as ws:
         msg = await asyncio.wait_for(ws.recv(), timeout=10)
@@ -170,11 +178,21 @@ async def websocket_check() -> bool:
         session_id = data["session"]["id"]
         print(f"✅ WebSocket connected. Session ID: {session_id}")
 
+        # GA Realtime `session.update` shape: `output_modalities` (not the
+        # legacy `modalities`) and `audio.input.turn_detection` (not a
+        # top-level `turn_detection`). The legacy shape returns an error
+        # event before `session.updated`.
         update = {
             "type": "session.update",
             "session": {
-                "modalities": ["text"],
-                "turn_detection": {"type": "server_vad"},
+                "type": "realtime",
+                "output_modalities": ["text"],
+                "audio": {
+                    "input": {
+                        "format": {"type": "audio/pcm", "rate": REALTIME_SAMPLE_RATE},
+                        "turn_detection": {"type": "server_vad"},
+                    },
+                },
             },
         }
         await ws.send(json.dumps(update))
@@ -198,16 +216,24 @@ def test_websocket() -> None:
 
 
 def test_tool_executor_dispatch() -> None:
-    from aria.core.tool_executor import ToolExecutor
+    from friday.core.tool_executor import ToolExecutor
 
     executor = ToolExecutor()
-    assert len(executor.tools) == 21, f"Expected 21 tools, found {len(executor.tools)}: {sorted(executor.tools)}"
+    # Tool count must match ToolExecutor.__init__ exactly — if a new generic
+    # primitive is added, bump this and document it. Mismatch usually means a
+    # tool was registered without a corresponding TOOL_DEFINITIONS schema (or
+    # vice versa), which silently breaks function calling.
+    expected_tool_count = 32
+    assert len(executor.tools) == expected_tool_count, (
+        f"Expected {expected_tool_count} tools, found {len(executor.tools)}: "
+        f"{sorted(executor.tools)}"
+    )
     print(f"Registered tools ({len(executor.tools)}): {', '.join(sorted(executor.tools))}")
 
     test_cases = [
         ("get_current_datetime", {}),
         ("list_files", {"path": "/tmp"}),
-        ("run_shell_command", {"command": "echo aria_test"}),
+        ("run_shell_command", {"command": "echo friday_test"}),
         ("search_web", {"query": "test"}),
     ]
     for tool_name, args in test_cases:
@@ -224,7 +250,7 @@ def test_tool_executor_dispatch() -> None:
 
 def test_system_prompt() -> None:
     prompt_path = ROOT / "system_prompt.txt"
-    alt_prompt_path = WORKSPACE / "data" / "aria" / "system_prompt.txt"
+    alt_prompt_path = WORKSPACE / "data" / "friday" / "system_prompt.txt"
     assert prompt_path.exists() or alt_prompt_path.exists(), "system_prompt.txt missing"
     prompt = (prompt_path if prompt_path.exists() else alt_prompt_path).read_text(encoding="utf-8")
     assert len(prompt) > 200, "system prompt too short"
@@ -240,29 +266,29 @@ def test_file_structure() -> None:
         "requirements.txt",
         "system_prompt.txt",
         "README.md",
-        "aria/__init__.py",
-        "aria/core/__init__.py",
-        "aria/core/realtime_client.py",
-        "aria/core/audio_manager.py",
-        "aria/core/tool_executor.py",
-        "aria/tools/__init__.py",
-        "aria/tools/filesystem.py",
-        "aria/tools/browser.py",
-        "aria/tools/apps.py",
-        "aria/tools/system.py",
-        "aria/tools/web_search.py",
-        "aria/ui/__init__.py",
-        "aria/ui/overlay.py",
-        "aria/ui/waveform.py",
-        "aria/ui/transcript.py",
-        "aria/ui/status_bar.py",
-        "aria/ui/theme.py",
+        "friday/__init__.py",
+        "friday/core/__init__.py",
+        "friday/core/realtime_client.py",
+        "friday/core/audio_manager.py",
+        "friday/core/tool_executor.py",
+        "friday/tools/__init__.py",
+        "friday/tools/filesystem.py",
+        "friday/tools/browser.py",
+        "friday/tools/apps.py",
+        "friday/tools/system.py",
+        "friday/tools/web_search.py",
+        "friday/ui/__init__.py",
+        "friday/ui/overlay.py",
+        "friday/ui/waveform.py",
+        "friday/ui/transcript.py",
+        "friday/ui/status_bar.py",
+        "friday/ui/theme.py",
     ]
     missing: list[str] = []
     print("File structure checklist:")
     for rel in expected:
         exists = (ROOT / rel).exists()
-        print(f"{'✅' if exists else '❌'} data/aria/{rel}")
+        print(f"{'✅' if exists else '❌'} data/friday/{rel}")
         if not exists:
             missing.append(rel)
     assert not missing, f"Missing expected files: {missing}"

@@ -17,10 +17,10 @@ from typing import Any
 
 LOGGER = logging.getLogger(__name__)
 # A dedicated logger for the back-and-forth so users can grep the transcript while Friday
-# is running (`python3 main.py | tee aria.log` is the easy path). Each line is a single
+# is running (`python3 main.py | tee friday.log` is the easy path). Each line is a single
 # turn-fragment or event; `_TranscriptAggregator` collapses streamed deltas into one
-# completed user/aria message per turn.
-CONVERSATION = logging.getLogger("aria.conversation")
+# completed user/friday message per turn.
+CONVERSATION = logging.getLogger("friday.conversation")
 
 
 class _TranscriptAggregator:
@@ -32,16 +32,16 @@ class _TranscriptAggregator:
     """
 
     def __init__(self) -> None:
-        self._buffers: dict[str, list[str]] = {"user": [], "aria": []}
+        self._buffers: dict[str, list[str]] = {"user": [], "friday": []}
 
     def append(self, text: str, speaker: str) -> None:
         if not text:
             return
-        key = "user" if speaker == "user" else "aria"
+        key = "user" if speaker == "user" else "friday"
         self._buffers.setdefault(key, []).append(text)
 
     def finalize(self, speaker: str) -> None:
-        key = "user" if speaker == "user" else "aria"
+        key = "user" if speaker == "user" else "friday"
         chunks = self._buffers.get(key) or []
         merged = "".join(chunks).strip()
         self._buffers[key] = []
@@ -101,11 +101,11 @@ async def voice_loop(
     cost_tracker: Any,
 ) -> None:
     """Run Friday's realtime voice loop and bridge backend events to Qt signals."""
-    from aria.core.realtime_client import (
+    from friday.core.realtime_client import (
         REALTIME_MODEL as _REALTIME_MODEL,
         INPUT_TRANSCRIPTION_MODEL as _INPUT_TRANSCRIPTION_MODEL,
     )
-    from aria.core import tool_history
+    from friday.core import tool_history
     running_loop = asyncio.get_running_loop()
     transcript_log = _TranscriptAggregator()
     overlay.status_signal.emit("thinking")
@@ -134,7 +134,7 @@ async def voice_loop(
     # we marshal the UI refresh back onto the asyncio loop via
     # call_soon_threadsafe.
     try:
-        from aria.tools import computer_use as _cu
+        from friday.tools import computer_use as _cu
 
         def _on_computer_use_usage(usage: dict) -> None:
             try:
@@ -161,17 +161,19 @@ async def voice_loop(
         # captured PCM16 chunk. When muted we ALSO stop the device entirely
         # (see `apply_mute_state` below) so this callback only runs when
         # streaming is intended; the extra mute_flag check is belt-and-braces.
+        from friday.ui.overlay import MUTE_UI_ENABLED
+
         def send_mic_chunk(b64: str) -> None:
-            if mute_flag.is_set():
+            if MUTE_UI_ENABLED and mute_flag.is_set():
                 return
             # Self-echo gate: drop mic chunks while Friday's own TTS is coming
             # out of the speakers. Without this, the laptop mic captures
             # Friday's voice, the server-side VAD fires speech_started, and
             # the response barges-in on itself after roughly one word.
-            # See aria.core.settings.echo_suppression_tail_ms for the knob.
+            # See friday.core.settings.echo_suppression_tail_ms for the knob.
             try:
-                from aria.core import settings as _aria_settings
-                tail_ms = int(_aria_settings.get().echo_suppression_tail_ms)
+                from friday.core import settings as _friday_settings
+                tail_ms = int(_friday_settings.get().echo_suppression_tail_ms)
             except Exception:  # noqa: BLE001 - never break the audio path
                 tail_ms = 300
             if tail_ms > 0 and audio.is_likely_self_echo(tail_ms=tail_ms):
@@ -194,33 +196,30 @@ async def voice_loop(
 
             future.add_done_callback(log_send_failure)
 
-        # Bridge the Qt-thread mute_flag onto the audio device. When the user
-        # mutes, the InputStream is stopped — no PCM is read from the
-        # microphone at all, no audio leaves this process, and the whisper
-        # meter cannot tick up. On unmute we re-open the stream with the same
-        # callback so unmute is instant.
-        capture_state = {"running": False}
+        if MUTE_UI_ENABLED:
+            # Bridge the Qt-thread mute_flag onto the audio device. When the user
+            # mutes, the InputStream is stopped — no PCM is read from the mic.
+            capture_state = {"running": False}
 
-        def apply_mute_state() -> None:
-            should_run = not mute_flag.is_set()
-            if should_run and not capture_state["running"]:
-                audio.start_capture(on_chunk_callback=send_mic_chunk)
-                capture_state["running"] = True
-                LOGGER.info("Mic capture started (unmuted)")
-            elif (not should_run) and capture_state["running"]:
-                audio.stop_capture()
-                capture_state["running"] = False
-                LOGGER.info("Mic capture stopped (muted)")
+            def apply_mute_state() -> None:
+                should_run = not mute_flag.is_set()
+                if should_run and not capture_state["running"]:
+                    audio.start_capture(on_chunk_callback=send_mic_chunk)
+                    capture_state["running"] = True
+                    LOGGER.info("Mic capture started (unmuted)")
+                elif (not should_run) and capture_state["running"]:
+                    audio.stop_capture()
+                    capture_state["running"] = False
+                    LOGGER.info("Mic capture stopped (muted)")
 
-        # Expose to the Qt-side mute handler via a thread-safe scheduling shim.
-        # We schedule `apply_mute_state` onto the asyncio loop so it never runs
-        # on Qt's main thread (sounddevice's start/stop can briefly block).
-        def schedule_mute_apply() -> None:
-            running_loop.call_soon_threadsafe(apply_mute_state)
+            def schedule_mute_apply() -> None:
+                running_loop.call_soon_threadsafe(apply_mute_state)
 
-        overlay._aria_apply_mute_callback = schedule_mute_apply  # type: ignore[attr-defined]
-
-        apply_mute_state()  # initial: start the device unless we boot muted
+            overlay._friday_apply_mute_callback = schedule_mute_apply  # type: ignore[attr-defined]
+            apply_mute_state()
+        else:
+            audio.start_capture(on_chunk_callback=send_mic_chunk)
+            LOGGER.info("Mic capture started (always on)")
 
         async def on_audio_delta(pcm_bytes: bytes) -> None:
             audio.play_audio(pcm_bytes)
@@ -289,10 +288,26 @@ async def voice_loop(
             audio.stop_playback()
             ms_played = audio.get_audio_duration_ms()
             LOGGER.debug("User interruption after %s ms of assistant audio", ms_played)
-            # Truncation requires the last assistant item id; the realtime client
-            # currently tracks response ids only, so playback is stopped locally.
+            await client.cancel_active_response()
             audio.reset_playback_counter()
             overlay.status_signal.emit("listening")
+
+        async def emergency_stop() -> int:
+            """Cancel speech, tools, and Computer Use — wired to the STOP button."""
+            audio.stop_playback()
+            audio.reset_playback_counter()
+            try:
+                from friday.tools import computer_use as _cu
+
+                _cu.cancel_all()
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("computer_use.cancel_all failed: %s", exc)
+            tools_cancelled = client.cancel_all_tool_tasks()
+            await client.cancel_active_response()
+            overlay.status_signal.emit("listening")
+            return tools_cancelled
+
+        overlay._friday_emergency_stop = emergency_stop  # type: ignore[attr-defined]
 
         async def on_speech_stopped() -> None:
             overlay.status_signal.emit("thinking")
@@ -341,7 +356,7 @@ async def voice_loop(
     except Exception as exc:  # noqa: BLE001 - launcher should surface backend errors to UI/logs
         LOGGER.exception("Friday voice loop stopped unexpectedly: %s", exc)
         overlay.status_signal.emit("idle")
-        overlay.transcript_signal.emit(f"Voice engine error: {exc}", "aria")
+        overlay.transcript_signal.emit(f"Voice engine error: {exc}", "friday")
     finally:
         audio.stop_capture()
         audio.stop_playback()
@@ -369,20 +384,20 @@ if __name__ == "__main__":
     from PyQt6.QtCore import QTimer
     from PyQt6.QtWidgets import QApplication
 
-    from aria.core.audio_manager import AudioManager
-    from aria.core.cost_tracker import CostTracker
-    from aria.core.realtime_client import RealtimeClient
-    from aria.core.tool_executor import ToolExecutor
-    from aria.ui.overlay import ARIAOverlay
+    from friday.core.audio_manager import AudioManager
+    from friday.core.cost_tracker import CostTracker
+    from friday.core.realtime_client import RealtimeClient
+    from friday.core.tool_executor import ToolExecutor
+    from friday.ui.overlay import MUTE_UI_ENABLED, FridayOverlay
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # Make the conversation logger stand out by suppressing its noisier siblings to WARNING.
-    logging.getLogger("aria.conversation").setLevel(logging.INFO)
+    logging.getLogger("friday.conversation").setLevel(logging.INFO)
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)  # Keep running in background.
 
-    overlay = ARIAOverlay()
+    overlay = FridayOverlay()
     overlay.show()
 
     client = RealtimeClient()
@@ -392,108 +407,104 @@ if __name__ == "__main__":
 
     loop = asyncio.new_event_loop()
 
-    # Thread-safe mute flag, shared between the Qt main thread (button click)
-    # and the asyncio thread (mic-chunk callback in `voice_loop`). Seeded from
-    # the overlay's initial state — Friday boots muted so ambient noise at launch
-    # cannot prime whisper into hallucinating a user turn.
+    # Thread-safe mute flag — only used when the mic-pill mute UI is enabled.
     mute_flag = threading.Event()
-    if overlay.is_muted():
-        mute_flag.set()
-        CONVERSATION.info(
-            "[STATUS] mic starts MUTED — click the mic pill in the overlay to begin listening"
-        )
-
-    def on_mute_toggled(muted: bool) -> None:
-        if muted:
+    if MUTE_UI_ENABLED:
+        if overlay.is_muted():
             mute_flag.set()
-            CONVERSATION.info("[STATUS] mic muted — whisper paused, capture stopping")
-        else:
-            mute_flag.clear()
-            CONVERSATION.info("[STATUS] mic unmuted — capture starting, whisper resuming")
-        # If the voice loop has wired its capture-toggle callback, fire it now
-        # so we actually stop / start the mic device — not just the cost meter.
-        apply_callback = getattr(overlay, "_aria_apply_mute_callback", None)
-        if callable(apply_callback):
-            try:
-                apply_callback()
-            except Exception as exc:  # noqa: BLE001 - never crash UI on audio toggle
-                LOGGER.warning("Mute apply failed: %s", exc)
-
-    overlay.mute_toggled.connect(on_mute_toggled)
-
-    # ---- Emergency STOP — cancel every in-flight tool task --------------
-    # Triggered by the red STOP button in the overlay. Does TWO things:
-    #   (1) cancels `delegate_ui_task` via its threading-level kill switch
-    #       (the action loop checks the event between steps and returns
-    #       immediately, releasing mouse + keyboard back to the user);
-    #   (2) cancels every asyncio tool task on the realtime client, which
-    #       aborts in-flight HTTP fetches, web searches, etc.
-    # The realtime model is told (via the function-call results that come
-    # back with "CANCELLED by user") that the user pressed STOP and should
-    # not retry the same tools.
-    def _on_stop_all_requested() -> None:
-        try:
-            from aria.tools import computer_use as _cu
-            _cu.cancel_all()
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("computer_use.cancel_all failed: %s", exc)
-        try:
-            n = client.cancel_all_tool_tasks()
             CONVERSATION.info(
-                "[STATUS] STOP pressed — cancelled %d in-flight tool task(s); "
-                "delegate_ui_task will abort at next step boundary",
-                n,
+                "[STATUS] mic starts MUTED — click the mic pill in the overlay to begin listening"
             )
+
+        def on_mute_toggled(muted: bool) -> None:
+            if muted:
+                mute_flag.set()
+                CONVERSATION.info("[STATUS] mic muted — whisper paused, capture stopping")
+            else:
+                mute_flag.clear()
+                CONVERSATION.info("[STATUS] mic unmuted — capture starting, whisper resuming")
+            apply_callback = getattr(overlay, "_friday_apply_mute_callback", None)
+            if callable(apply_callback):
+                try:
+                    apply_callback()
+                except Exception as exc:  # noqa: BLE001 - never crash UI on audio toggle
+                    LOGGER.warning("Mute apply failed: %s", exc)
+
+        overlay.mute_toggled.connect(on_mute_toggled)
+    else:
+        CONVERSATION.info("[STATUS] mic always on — speak anytime to interrupt or talk")
+
+    # ---- Emergency STOP — speech, tools, and Computer Use ----------------
+    def _on_stop_all_requested() -> None:
+        # Stop local TTS immediately even if the asyncio loop is not ready yet.
+        try:
+            audio.stop_playback()
         except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("cancel_all_tool_tasks failed: %s", exc)
+            LOGGER.warning("stop_playback failed: %s", exc)
+
+        stop_coro = getattr(overlay, "_friday_emergency_stop", None)
+        if loop.is_running() and stop_coro is not None:
+            future = asyncio.run_coroutine_threadsafe(stop_coro(), loop)
+
+            def _log_stop(completed: Any) -> None:
+                try:
+                    if completed.cancelled():
+                        return
+                    exc = completed.exception()
+                    if exc is not None:
+                        LOGGER.warning("Emergency stop failed: %s", exc)
+                        return
+                    n = completed.result()
+                    CONVERSATION.info(
+                        "[STATUS] STOP pressed — cancelled %d in-flight tool task(s); "
+                        "speech and Computer Use halted",
+                        n,
+                    )
+                except Exception as log_exc:  # noqa: BLE001
+                    LOGGER.warning("Emergency stop callback failed: %s", log_exc)
+
+            future.add_done_callback(_log_stop)
+        else:
+            CONVERSATION.info("[STATUS] STOP pressed — playback halted (voice loop not ready)")
 
     overlay.stop_all_requested.connect(_on_stop_all_requested)
 
-    # ---- Global push-to-talk (hold F5 anywhere on the system to speak) ----
-    # The listener runs on its own thread (pynput's Quartz event tap), so we
-    # must NOT touch Qt widgets directly from its callbacks. We emit the
-    # overlay's `external_mute_request` signal instead — Qt auto-queues it
-    # onto the overlay's main thread, which then runs the same code path as
-    # a manual mic-pill click. ``_ptt_state`` remembers whether the user had
-    # the mic open before they grabbed F5, so releasing the key restores
-    # their prior intent (if you were already unmuted, F5-release does not
-    # mute you).
-    from aria.core import settings as _ptt_settings
-    from aria.core.push_to_talk import PushToTalkListener
-
-    _ptt_state: dict[str, Any] = {"prior_muted": None}
-
-    def _on_ptt_press() -> None:
-        # Snapshot intent. If the user is already unmuted, do nothing on press
-        # and skip the auto-mute on release.
-        _ptt_state["prior_muted"] = overlay.is_muted()
-        if overlay.is_muted():
-            overlay.external_mute_request.emit(False)
-
-    def _on_ptt_release() -> None:
-        prior = _ptt_state.get("prior_muted")
-        _ptt_state["prior_muted"] = None
-        if prior:
-            overlay.external_mute_request.emit(True)
-
-    _ptt_key = (_ptt_settings.get().push_to_talk_key or "").strip().lower()
+    # ---- Global push-to-talk (only when mic-mute UI is enabled) ----------
     _ptt_listener: PushToTalkListener | None = None
-    if _ptt_key and _ptt_key not in {"none", "off", "disabled"}:
-        _ptt_listener = PushToTalkListener(
-            on_press=_on_ptt_press,
-            on_release=_on_ptt_release,
-            hotkey=_ptt_key,
-        )
-        _ptt_listener.start()
-        _friendly = {
-            "right_option": "Right Option (⌥)",
-            "right_cmd": "Right Cmd (⌘)",
-            "caps_lock": "Caps Lock",
-        }.get(_ptt_key, _ptt_key.upper())
-        CONVERSATION.info(
-            "[STATUS] push-to-talk armed on %s — hold to speak, release to mute",
-            _friendly,
-        )
+    if MUTE_UI_ENABLED:
+        from friday.core import settings as _ptt_settings
+        from friday.core.push_to_talk import PushToTalkListener
+
+        _ptt_state: dict[str, Any] = {"prior_muted": None}
+
+        def _on_ptt_press() -> None:
+            _ptt_state["prior_muted"] = overlay.is_muted()
+            if overlay.is_muted():
+                overlay.external_mute_request.emit(False)
+
+        def _on_ptt_release() -> None:
+            prior = _ptt_state.get("prior_muted")
+            _ptt_state["prior_muted"] = None
+            if prior:
+                overlay.external_mute_request.emit(True)
+
+        _ptt_key = (_ptt_settings.get().push_to_talk_key or "").strip().lower()
+        if _ptt_key and _ptt_key not in {"none", "off", "disabled"}:
+            _ptt_listener = PushToTalkListener(
+                on_press=_on_ptt_press,
+                on_release=_on_ptt_release,
+                hotkey=_ptt_key,
+            )
+            _ptt_listener.start()
+            _friendly = {
+                "right_option": "Right Option (⌥)",
+                "right_cmd": "Right Cmd (⌘)",
+                "caps_lock": "Caps Lock",
+            }.get(_ptt_key, _ptt_key.upper())
+            CONVERSATION.info(
+                "[STATUS] push-to-talk armed on %s — hold to speak, release to mute",
+                _friendly,
+            )
 
     # Wire the composer's submit signal from the Qt main thread (not the asyncio
     # thread). PyQt6 cross-thread connections to a plain Python callable are
@@ -532,13 +543,13 @@ if __name__ == "__main__":
     overlay.user_text_submitted.connect(submit_user_text_qt)
 
     # Settings dialog — opens on gear click in the overlay header. The dialog
-    # itself mutates aria.core.settings.STORE; when fields that need a live
+    # itself mutates friday.core.settings.STORE; when fields that need a live
     # session.update change, we forward that to the realtime client thread.
     settings_dialog_state: dict[str, Any] = {"dialog": None}
 
     def _open_settings_dialog() -> None:
-        from aria.core.settings import STORE as SETTINGS_STORE
-        from aria.ui.settings_dialog import SettingsDialog
+        from friday.core.settings import STORE as SETTINGS_STORE
+        from friday.ui.settings_dialog import SettingsDialog
 
         dlg = settings_dialog_state.get("dialog")
         if dlg is None:
@@ -589,7 +600,7 @@ if __name__ == "__main__":
     history_dialog_state: dict[str, Any] = {"dialog": None}
 
     def _open_history_dialog() -> None:
-        from aria.ui.tool_history_dialog import ToolHistoryDialog
+        from friday.ui.tool_history_dialog import ToolHistoryDialog
 
         dlg = history_dialog_state.get("dialog")
         if dlg is None:
@@ -607,7 +618,7 @@ if __name__ == "__main__":
     # tool back. Without this wiring the tool auto-denies.
     import uuid as _uuid
 
-    from aria.tools import capabilities as _capabilities
+    from friday.tools import capabilities as _capabilities
 
     def _prompt_capability_from_async(
         name: str, reason: str, suggested: str, resolver: Any
@@ -647,7 +658,7 @@ if __name__ == "__main__":
     # Push the cost/model pill once a second so whisper seconds tick up live
     # even between response.done events.
     def _tick_cost_label() -> None:
-        from aria.core.realtime_client import REALTIME_MODEL, INPUT_TRANSCRIPTION_MODEL
+        from friday.core.realtime_client import REALTIME_MODEL, INPUT_TRANSCRIPTION_MODEL
         snap = cost_tracker.snapshot()
         label = (
             f"{REALTIME_MODEL} + {INPUT_TRANSCRIPTION_MODEL}  ·  ${snap.usd_total:.4f}"

@@ -18,7 +18,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from aria.core import settings as _settings
+from friday.core import settings as _settings
 
 
 @dataclass

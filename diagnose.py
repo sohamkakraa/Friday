@@ -10,7 +10,7 @@ from typing import Any
 
 import websockets
 
-from aria.core.realtime_client import (
+from friday.core.realtime_client import (
     INPUT_TRANSCRIPTION_MODEL,
     REALTIME_MODEL,
     REALTIME_SAMPLE_RATE,
@@ -68,14 +68,17 @@ async def _next_relevant_event(ws: Any, timeout: float) -> dict[str, Any]:
 
 
 async def main() -> int:
-    _model_env = os.environ.get("ARIA_REALTIME_MODEL")
+    _model_env = (
+        os.environ.get("FRIDAY_REALTIME_MODEL")
+        or os.environ.get("ARIA_REALTIME_MODEL")  # pre-rename name
+    )
     if _model_env is not None and str(_model_env).strip():
         print(
             f"Using Realtime model: {REALTIME_MODEL!r} "
-            "(from ARIA_REALTIME_MODEL; repo default is 'gpt-realtime-2' if unset)"
+            "(from FRIDAY_REALTIME_MODEL; repo default is 'gpt-realtime-2' if unset)"
         )
     else:
-        print(f"Using Realtime model: {REALTIME_MODEL!r} (default; set ARIA_REALTIME_MODEL to override)")
+        print(f"Using Realtime model: {REALTIME_MODEL!r} (default; set FRIDAY_REALTIME_MODEL to override)")
     print(f"Using transcription model: {INPUT_TRANSCRIPTION_MODEL!r}")
     if not os.environ.get("OPENAI_API_KEY", "").strip():
         print(
@@ -142,8 +145,8 @@ async def main() -> int:
                 "Tip: a model id was rejected. The repo default is `gpt-realtime-2` (conversation) "
                 "and `gpt-realtime-whisper` (transcription) — both require the GA Realtime endpoint, "
                 "which this client now targets (no `OpenAI-Beta` header). If your account is not on "
-                "GA, fall back with `export ARIA_REALTIME_MODEL=gpt-realtime` and "
-                "`export ARIA_INPUT_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe`.",
+                "GA, fall back with `export FRIDAY_REALTIME_MODEL=gpt-realtime` and "
+                "`export FRIDAY_INPUT_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe`.",
                 file=sys.stderr,
             )
         elif "insufficient_quota" in msg or "1013" in msg:

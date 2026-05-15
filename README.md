@@ -4,7 +4,7 @@ A macOS desktop voice + text assistant. Friday pairs OpenAI's Realtime API with 
 
 The agent is deliberately task-agnostic: there are no per-vendor integrations (no flight search, no calendar SDK, no email API). The model reasons over generic primitives instead.
 
-> The Python package directory is named `aria/` and the logger namespace is `aria.*` for backward compatibility. The user-facing brand is **Friday**.
+> The Python package directory is named `friday/` and the logger namespace is `friday.`*. The user-facing brand is **Friday**. Pre-rename `ARIA_`* environment variables are still honoured as a fallback so existing shell exports keep working — prefer the new `FRIDAY_*` names going forward.
 
 ## Requirements
 
@@ -35,12 +35,14 @@ A floating overlay appears with mic status, transcripts, and a waveform. Speak n
 
 On first launch macOS will prompt for several permissions. Grant them in **System Settings → Privacy & Security**:
 
-| Permission        | Why Friday needs it                                                  |
-| ----------------- | -------------------------------------------------------------------- |
-| Microphone        | Stream PCM audio to the Realtime API                                 |
-| Accessibility     | Drive apps and browsers via AppleScript / System Events              |
-| Screen Recording  | Capture screenshots on request                                       |
-| Automation        | Send Apple Events to Safari, Chrome, Finder, Calendar, etc.          |
+
+| Permission       | Why Friday needs it                                         |
+| ---------------- | ----------------------------------------------------------- |
+| Microphone       | Stream PCM audio to the Realtime API                        |
+| Accessibility    | Drive apps and browsers via AppleScript / System Events     |
+| Screen Recording | Capture screenshots on request                              |
+| Automation       | Send Apple Events to Safari, Chrome, Finder, Calendar, etc. |
+
 
 ## Generic Tool Surface
 
@@ -70,21 +72,25 @@ She is prompted to **lead her next reply with a correction** the moment you paus
 
 Tune the pause threshold via env var:
 
-| `ARIA_VAD_EAGERNESS` | Approx. max wait |
-| -------------------- | ---------------- |
-| `high` (default)     | ~2s              |
-| `medium`             | ~4s              |
-| `low`                | ~8s              |
+
+| `FRIDAY_VAD_EAGERNESS` | Approx. max wait |
+| ---------------------- | ---------------- |
+| `high` (default)       | ~2s              |
+| `medium`               | ~4s              |
+| `low`                  | ~8s              |
+
 
 ```bash
-export ARIA_VAD_EAGERNESS=medium
+export FRIDAY_VAD_EAGERNESS=medium
 ```
+
+The legacy `ARIA_VAD_EAGERNESS` name is also accepted for backwards compatibility.
 
 ## Architecture
 
 ```
 main.py                 ── Qt main thread + asyncio background thread
-aria/
+friday/
 ├── core/
 │   ├── realtime_client.py   WebSocket session, audio streaming, tool routing
 │   ├── tool_executor.py     Dispatches model tool calls to local handlers
@@ -106,9 +112,9 @@ aria/
 
 Three layers:
 
-1. **Voice engine** — `aria.core.realtime_client.RealtimeClient` maintains the Realtime WebSocket session, streams mic audio, plays decoded audio deltas, and forwards tool calls.
-2. **Tool layer** — `aria.core.tool_executor.ToolExecutor` runs model-requested actions against the generic primitives above. Safety filtering for shell commands lives here.
-3. **UI overlay** — `aria.ui.overlay.ARIAOverlay` runs on the Qt main thread and receives thread-safe signals from the asyncio loop.
+1. **Voice engine** — `friday.core.realtime_client.RealtimeClient` maintains the Realtime WebSocket session, streams mic audio, plays decoded audio deltas, and forwards tool calls.
+2. **Tool layer** — `friday.core.tool_executor.ToolExecutor` runs model-requested actions against the generic primitives above. Safety filtering for shell commands lives here.
+3. **UI overlay** — `friday.ui.overlay.FridayOverlay` runs on the Qt main thread and receives thread-safe signals from the asyncio loop.
 
 ## Diagnostics
 
@@ -135,7 +141,7 @@ python3 -m pytest tests/
 ├── main.py              entry point
 ├── diagnose.py          environment health check
 ├── system_prompt.txt    Friday's behaviour spec sent to the model
-├── aria/                Python package (kept named `aria` for backwards-compat)
+├── friday/              Python package
 └── tests/
 ```
 

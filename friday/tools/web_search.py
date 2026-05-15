@@ -23,18 +23,18 @@ def _maybe_mirror_to_browser(url: str, *, label: str = "") -> None:
 
     Failures here are intentionally swallowed: the *tool result* (text to the
     model) is the primary deliverable, and a browser glitch must never break
-    the call. Uses `aria.tools.browser.open_url` so it goes through the same
+    the call. Uses `friday.tools.browser.open_url` so it goes through the same
     AppleScript path as the model-callable `open_url` tool.
     """
     try:
-        from aria.core.settings import get as _get_settings
+        from friday.core.settings import get as _get_settings
 
         if not _get_settings().mirror_search_to_browser:
             return
     except Exception:  # noqa: BLE001 - never crash a tool on a settings read
         return
     try:
-        from aria.tools.browser import open_url as _open_url
+        from friday.tools.browser import open_url as _open_url
 
         _open_url(url)
     except Exception:  # noqa: BLE001 - browser open is best-effort

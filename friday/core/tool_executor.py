@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from aria.tools import (
+from friday.tools import (
     apps,
     browser,
     capabilities,

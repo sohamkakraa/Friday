@@ -5,9 +5,9 @@ BG_COLOR = "rgba(12, 12, 18, 0.92)"
 BORDER_COLOR = "rgba(255, 255, 255, 0.08)"
 
 # Transcript bubble palette.
-ARIA_TEXT_COLOR = "rgba(226, 232, 240, 0.96)"  # near-white
-ARIA_BUBBLE_BG = "rgba(59, 130, 246, 0.16)"     # soft blue tint
-ARIA_BUBBLE_BORDER = "rgba(59, 130, 246, 0.32)"
+FRIDAY_TEXT_COLOR = "rgba(226, 232, 240, 0.96)"  # near-white
+FRIDAY_BUBBLE_BG = "rgba(59, 130, 246, 0.16)"     # soft blue tint
+FRIDAY_BUBBLE_BORDER = "rgba(59, 130, 246, 0.32)"
 USER_TEXT_COLOR = "rgba(245, 245, 250, 0.95)"
 USER_BUBBLE_BG = "rgba(255, 255, 255, 0.08)"
 USER_BUBBLE_BORDER = "rgba(255, 255, 255, 0.12)"

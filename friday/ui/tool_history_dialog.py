@@ -3,7 +3,7 @@
 Shows every tool call Friday has made this session, grouped into parallel
 batches (one batch per Realtime `response_id`). Each batch renders as a
 collapsible card with status icons, durations, and short result previews. The
-dialog subscribes to `aria.core.tool_history.LOG` and repaints live as new
+dialog subscribes to `friday.core.tool_history.LOG` and repaints live as new
 calls land — open it once and leave it open during a research turn to watch
 parallel work happen in real time.
 """
@@ -29,8 +29,8 @@ except ModuleNotFoundError:  # pragma: no cover - headless fallback
     QDialog = object  # type: ignore[assignment, misc]
     pyqtSignal = None  # type: ignore[assignment]
 
-from aria.core import tool_history
-from aria.ui import theme
+from friday.core import tool_history
+from friday.ui import theme
 
 LOGGER = logging.getLogger(__name__)
 

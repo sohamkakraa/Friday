@@ -39,8 +39,8 @@ def set_clipboard(text: str) -> str:
 
 
 def take_screenshot() -> str:
-    """Take a silent screenshot to /tmp/aria_screenshot.png."""
-    path = "/tmp/aria_screenshot.png"
+    """Take a silent screenshot to /tmp/friday_screenshot.png."""
+    path = "/tmp/friday_screenshot.png"
     result = subprocess.run(["screencapture", "-x", path], capture_output=True, text=True, check=False)
     if result.returncode != 0:
         return f"Failed to take screenshot: {result.stderr.strip() or result.stdout.strip()}"

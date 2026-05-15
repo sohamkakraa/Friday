@@ -1,10 +1,14 @@
 """Main floating PyQt6 overlay window for Friday.
 
-Run directly with ``python3 aria/ui/overlay.py`` from ``data/aria`` to launch a
-self-contained mock demo mode.
+Run directly with ``python3 friday/ui/overlay.py`` from the repo root to
+launch a self-contained mock demo mode.
 """
 
 from __future__ import annotations
+
+# Mic mute UI + push-to-talk are disabled for now so the mic stays hot and
+# server-side barge-in can interrupt Friday mid-sentence.
+MUTE_UI_ENABLED = False
 
 import itertools
 import random
@@ -12,9 +16,9 @@ import sys
 from pathlib import Path
 
 if __package__ in {None, ""}:
-    # Support direct execution: python3 aria/ui/overlay.py
+    # Support direct execution: python3 friday/ui/overlay.py
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    __package__ = "aria.ui"
+    __package__ = "friday.ui"
 
 try:
     from PyQt6.QtCore import QPoint, QTimer, Qt, pyqtSignal
@@ -311,10 +315,10 @@ class _ActivatingLineEdit(QLineEdit):
         super().mousePressEvent(event)
 
 
-class ARIAOverlay(QMainWindow):
+class FridayOverlay(QMainWindow):
     """Floating always-on-top Friday status, waveform, and transcript window."""
 
-    transcript_signal = pyqtSignal(str, str)  # streaming delta (text, speaker: "user"|"aria")
+    transcript_signal = pyqtSignal(str, str)  # streaming delta (text, speaker: "user"|"friday")
     transcript_done_signal = pyqtSignal(str)  # speaker whose utterance is finalized
     tool_signal = pyqtSignal(str)  # one-line tool-call summary (e.g. "open_app: Safari")
     status_signal = pyqtSignal(str)  # "idle"|"listening"|"thinking"|"speaking"
@@ -345,10 +349,8 @@ class ARIAOverlay(QMainWindow):
         super().__init__()
         self._drag_position: QPoint | None = None
         self._status = "idle"
-        # Start MUTED by default so ambient noise at launch (TV, typing, fan hum)
-        # cannot prime whisper into hallucinating a user turn before the user has
-        # even said anything. The user clicks the mic pill to start listening.
-        self._muted: bool = True
+        # When mute UI is enabled, boot muted so ambient noise cannot prime a turn.
+        self._muted: bool = MUTE_UI_ENABLED
 
         # NOTE: deliberately no Qt.WindowType.Tool — on macOS that creates an NSPanel
         # utility window which hides whenever the owning app deactivates. We want this
@@ -384,9 +386,9 @@ class ARIAOverlay(QMainWindow):
 
     def _build_layout(self) -> None:
         root = QWidget()
-        root.setObjectName("ariaOverlayRoot")
+        root.setObjectName("fridayOverlayRoot")
         root.setStyleSheet(
-            "#ariaOverlayRoot {"
+            "#fridayOverlayRoot {"
             f"background: {theme.BG_COLOR};"
             f"border: 1px solid {theme.BORDER_COLOR};"
             f"border-radius: {theme.BORDER_RADIUS}px;"
@@ -424,14 +426,15 @@ class ARIAOverlay(QMainWindow):
             "font-weight: 600;"
         )
         self.status_bar = StatusBarWidget()
-        self.mute_button = self._build_mute_button()
+        self.mute_button = self._build_mute_button() if MUTE_UI_ENABLED else None
         self.stop_button = self._build_stop_button()
         self.history_button = self._build_history_button()
         self.settings_button = self._build_settings_button()
         header_layout.addWidget(brand, 0, Qt.AlignmentFlag.AlignVCenter)
         header_layout.addStretch(1)
         header_layout.addWidget(self.stop_button, 0, Qt.AlignmentFlag.AlignVCenter)
-        header_layout.addWidget(self.mute_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        if self.mute_button is not None:
+            header_layout.addWidget(self.mute_button, 0, Qt.AlignmentFlag.AlignVCenter)
         header_layout.addWidget(self.history_button, 0, Qt.AlignmentFlag.AlignVCenter)
         header_layout.addWidget(self.settings_button, 0, Qt.AlignmentFlag.AlignVCenter)
         header_layout.addWidget(self.status_bar, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -496,9 +499,9 @@ class ARIAOverlay(QMainWindow):
         `● running 3 tools: search_web · fetch_url · search_web`.
         """
         strip = QWidget()
-        strip.setObjectName("ariaToolsInflightStrip")
+        strip.setObjectName("fridayToolsInflightStrip")
         strip.setStyleSheet(
-            "#ariaToolsInflightStrip {"
+            "#fridayToolsInflightStrip {"
             "  background: rgba(120,200,255,0.06);"
             "  border-top: 1px solid rgba(120,200,255,0.16);"
             "  border-bottom: 1px solid rgba(120,200,255,0.10);"
@@ -552,9 +555,9 @@ class ARIAOverlay(QMainWindow):
     def _build_capability_banner(self) -> QWidget:
         """Banner shown when the model calls `request_capability`. Hidden by default."""
         banner = QWidget()
-        banner.setObjectName("ariaCapabilityBanner")
+        banner.setObjectName("fridayCapabilityBanner")
         banner.setStyleSheet(
-            "#ariaCapabilityBanner {"
+            "#fridayCapabilityBanner {"
             "  background: rgba(248,201,123,0.10);"
             "  border-top: 1px solid rgba(248,201,123,0.40);"
             "  border-bottom: 1px solid rgba(248,201,123,0.20);"
@@ -645,7 +648,7 @@ class ARIAOverlay(QMainWindow):
             except Exception:  # noqa: BLE001 - never crash on resolver failure
                 import logging
 
-                logging.getLogger("aria.overlay").exception(
+                logging.getLogger("friday.overlay").exception(
                     "Capability resolver raised for %s", request_id
                 )
 
@@ -710,9 +713,8 @@ class ARIAOverlay(QMainWindow):
             pass
         try:
             button.setToolTip(  # type: ignore[attr-defined]
-                "Cancel all in-flight tool tasks (Computer Use, scripted "
-                "actions, web fetches). Use when Friday is doing something "
-                "you didn't intend."
+                "Stop Friday — cancel speech, tool tasks, and Computer Use. "
+                "Also use this to interrupt a long answer."
             )
         except Exception:  # noqa: BLE001
             pass
@@ -830,6 +832,8 @@ class ARIAOverlay(QMainWindow):
         Shared core for the click handler and the cross-thread PTT bridge so
         both paths end up with consistent visuals + signal emission.
         """
+        if not MUTE_UI_ENABLED:
+            return
         if self._muted == muted:
             return
         self._muted = muted
@@ -841,6 +845,8 @@ class ARIAOverlay(QMainWindow):
         self.mute_toggled.emit(self._muted)
 
     def is_muted(self) -> bool:
+        if not MUTE_UI_ENABLED:
+            return False
         return self._muted
 
     def _build_composer(self) -> QWidget:
@@ -851,9 +857,9 @@ class ARIAOverlay(QMainWindow):
         realtime client so typed messages are sent over the same session as voice.
         """
         composer = QWidget()
-        composer.setObjectName("ariaComposer")
+        composer.setObjectName("fridayComposer")
         composer.setStyleSheet(
-            "#ariaComposer { background: transparent; "
+            "#fridayComposer { background: transparent; "
             f"border-top: 1px solid {theme.BORDER_COLOR}; }}"
         )
         row = QHBoxLayout(composer)
@@ -868,7 +874,7 @@ class ARIAOverlay(QMainWindow):
         self.text_input.setStyleSheet(
             "QLineEdit {"
             "  background: rgba(255,255,255,0.04);"
-            f"  color: {theme.ARIA_TEXT_COLOR};"
+            f"  color: {theme.FRIDAY_TEXT_COLOR};"
             "  border: 1px solid rgba(255,255,255,0.10);"
             "  border-radius: 8px;"
             "  padding: 4px 10px;"
@@ -893,7 +899,7 @@ class ARIAOverlay(QMainWindow):
         send_button.setStyleSheet(
             "QPushButton {"
             "  background: rgba(120, 160, 255, 0.18);"
-            f"  color: {theme.ARIA_TEXT_COLOR};"
+            f"  color: {theme.FRIDAY_TEXT_COLOR};"
             "  border: 1px solid rgba(120, 160, 255, 0.40);"
             "  border-radius: 8px;"
             "  padding: 4px 14px;"
@@ -915,7 +921,7 @@ class ARIAOverlay(QMainWindow):
     def _submit_text_input(self) -> None:
         """Read the composer, emit `user_text_submitted`, and clear/refocus the field."""
         import logging
-        logger = logging.getLogger("aria.overlay")
+        logger = logging.getLogger("friday.overlay")
         try:
             raw = self.text_input.text()
         except Exception as exc:  # noqa: BLE001 - extremely defensive
@@ -1028,12 +1034,9 @@ class ARIAOverlay(QMainWindow):
         """Thread-safe slot connected to status_signal."""
         normalized = status if status in {"idle", "listening", "thinking", "speaking"} else "idle"
         self._status = normalized
-        # Mute always overrides the displayed state — the button is the source of truth
-        # for "is the mic gated"; the underlying conversational state still updates so
-        # we can restore the correct indicator the moment the user unmutes.
-        display = "muted" if self._muted else normalized
+        display = "muted" if (MUTE_UI_ENABLED and self._muted) else normalized
         self.status_bar.set_status(display)
-        if self._muted:
+        if MUTE_UI_ENABLED and self._muted:
             waveform_mode = "idle"
         else:
             waveform_mode = (
@@ -1084,7 +1087,7 @@ class ARIAOverlay(QMainWindow):
 def run_demo() -> int:
     """Launch a mock scripted overlay demo independent of the voice backend."""
     app = QApplication(sys.argv)
-    overlay = ARIAOverlay()
+    overlay = FridayOverlay()
     overlay.show()
 
     script = itertools.cycle(
@@ -1093,7 +1096,7 @@ def run_demo() -> int:
             ("thinking", "", "", 1200),
             (
                 "speaking",
-                "aria",
+                "friday",
                 "You have 14 items on your desktop, including three screenshots and a project folder named Friday.",
                 3200,
             ),

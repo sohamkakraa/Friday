@@ -20,7 +20,7 @@ env/
 
 # Local runtime
 *.log
-aria.log
+friday.log
 tests/test_results.txt
 
 # Secrets

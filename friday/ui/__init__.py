@@ -1,14 +1,14 @@
 """PyQt6 overlay UI components for Friday."""
 
 __all__ = [
-    "ARIAOverlay",
+    "FridayOverlay",
     "TranscriptWidget",
     "StatusBarWidget",
     "WaveformWidget",
 ]
 
 try:
-    from .overlay import ARIAOverlay
+    from .overlay import FridayOverlay
     from .status_bar import StatusBarWidget
     from .transcript import TranscriptWidget
     from .waveform import WaveformWidget

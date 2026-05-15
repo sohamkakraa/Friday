@@ -19,7 +19,7 @@ except ImportError:
 
 LOGGER = logging.getLogger(__name__)
 
-from aria.core import settings as _settings
+from friday.core import settings as _settings
 
 # 24 kHz mono PCM16 is what `audio_manager.py` captures and plays back; pinned
 # into the GA `audio.{input,output}.format` blocks below.
@@ -699,6 +699,19 @@ class RealtimeClient:
                 cancelled += 1
         return cancelled
 
+    async def cancel_active_response(self) -> None:
+        """Cancel the assistant's in-flight response (speech, tools, or both).
+
+        Safe to call when nothing is active — the API returns a benign error.
+        Clears local follow-up state so a stale tool result cannot spawn a new
+        turn after the user hits STOP or barges in with their voice.
+        """
+        if self.websocket is None:
+            return
+        await self._send_json({"type": "response.cancel"})
+        self.current_response_id = None
+        self._pending_followup_response = False
+
     async def close(self) -> None:
         """Close the realtime WebSocket."""
         if self.websocket is not None:
@@ -719,7 +732,7 @@ class RealtimeClient:
         # today's date, the user's timezone and likely city, locale, and
         # machine identity without having to ask or hallucinate.
         try:
-            from aria.core.context import to_prompt_block as _context_block
+            from friday.core.context import to_prompt_block as _context_block
 
             instructions = _context_block() + "\n\n" + instructions
         except Exception as exc:  # noqa: BLE001 - context is nice-to-have
@@ -934,14 +947,14 @@ class RealtimeClient:
                 "response.output_audio_transcript.delta",
                 "response.audio_transcript.delta",
             }:
-                await self._call_callback(on_transcript_delta, event.get("delta", ""), speaker="aria")
+                await self._call_callback(on_transcript_delta, event.get("delta", ""), speaker="friday")
 
             elif event_type in {
                 "response.output_audio_transcript.done",
                 "response.audio_transcript.done",
                 "response.output_text.done",
             }:
-                await self._call_callback(on_transcript_done, "aria")
+                await self._call_callback(on_transcript_done, "friday")
 
             elif event_type == "conversation.item.input_audio_transcription.delta":
                 delta_text = event.get("delta", "") or ""
@@ -1008,24 +1021,38 @@ class RealtimeClient:
                 if args is not None:
                     call_id = event.get("call_id") or key
                     fn_name = event.get("name") or event.get("function", {}).get("name")
-                    response_id = (
-                        event.get("response_id")
-                        or self.current_response_id
-                        or ""
-                    )
-                    # Dispatch as a background task so parallel function calls
-                    # emitted within the same response can run concurrently.
-                    # The event-loop keeps reading from the socket while each
-                    # tool executes; `send_tool_result` is responsible for the
-                    # ordering of follow-up `response.create` triggers, so it
-                    # is safe for results to arrive in any order.
-                    task = asyncio.create_task(
-                        self._call_callback(
-                            on_tool_call, call_id, fn_name, args, response_id
+                    # A malformed `response.function_call_arguments.done` with
+                    # no `name` and no nested `function.name` would otherwise
+                    # be dispatched to the tool executor as `None`, which it
+                    # answers with "unknown tool" — feeding noise back into
+                    # the model and confusing its retry logic. Skip and log
+                    # so the next tool call still works.
+                    if not fn_name:
+                        LOGGER.warning(
+                            "Skipping tool dispatch with no function name "
+                            "(call_id=%s, args keys=%s)",
+                            call_id,
+                            sorted(args.keys()) if isinstance(args, dict) else "?",
                         )
-                    )
-                    self._inflight_tool_tasks.add(task)
-                    task.add_done_callback(self._inflight_tool_tasks.discard)
+                    else:
+                        response_id = (
+                            event.get("response_id")
+                            or self.current_response_id
+                            or ""
+                        )
+                        # Dispatch as a background task so parallel function calls
+                        # emitted within the same response can run concurrently.
+                        # The event-loop keeps reading from the socket while each
+                        # tool executes; `send_tool_result` is responsible for the
+                        # ordering of follow-up `response.create` triggers, so it
+                        # is safe for results to arrive in any order.
+                        task = asyncio.create_task(
+                            self._call_callback(
+                                on_tool_call, call_id, fn_name, args, response_id
+                            )
+                        )
+                        self._inflight_tool_tasks.add(task)
+                        task.add_done_callback(self._inflight_tool_tasks.discard)
 
             elif event_type == "response.done":
                 resp = event.get("response") or {}
@@ -1059,7 +1086,7 @@ class RealtimeClient:
                 self.current_response_id = None
                 # Drop any incomplete function-call argument fragments left behind.
                 self._function_argument_chunks.clear()
-                await self._call_callback(on_transcript_done, "aria")
+                await self._call_callback(on_transcript_done, "friday")
                 await self._call_callback(on_response_done)
                 # If any tool result was added during this response, ask the
                 # model for a new turn so it can observe the tool output and

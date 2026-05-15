@@ -600,7 +600,7 @@ def _delegate_ui_task_locked(
     """The original action loop, run under `_RUN_LOCK` with cancel checks."""
     # Settings overrides (live-tunable from the settings dialog).
     try:
-        from aria.core import settings as _settings
+        from friday.core import settings as _settings
         s = _settings.get()
         model = getattr(s, "computer_use_model", DEFAULT_MODEL) or DEFAULT_MODEL
         max_screenshot_width = int(
@@ -626,7 +626,7 @@ def _delegate_ui_task_locked(
 
     if app:
         try:
-            from aria.tools import apps as _apps
+            from friday.tools import apps as _apps
             _apps.focus_app(app)
             time.sleep(0.6)
         except Exception:  # noqa: BLE001

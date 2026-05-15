@@ -16,7 +16,7 @@ def get_current_datetime() -> str:
 
     Kept here as a convenience alias for tests and tool callers that import
     filesystem helpers together. The canonical system tool exposes the same
-    behavior from ``aria.tools.system``.
+    behavior from ``friday.tools.system``.
     """
     now = _dt.datetime.now().astimezone()
     return now.strftime("Current date/time: %A, %B %d, %Y at %I:%M:%S %p %Z")

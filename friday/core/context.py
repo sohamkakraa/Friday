@@ -6,10 +6,13 @@ info. All of this is collected locally (no network calls by default) and
 prepended to the prompt at `session.update` time so the model can ground
 date/place-aware reasoning without hallucinating.
 
-Set `ARIA_SHARE_IP_LOCATION=1` to opt in to a one-shot reverse-geolocation
+Set `FRIDAY_SHARE_IP_LOCATION=1` to opt in to a one-shot reverse-geolocation
 lookup (best-effort, 2s timeout, no API key). Otherwise we derive the user's
 likely city from the system timezone (e.g. `Europe/Amsterdam` → Amsterdam),
 which is free, offline, and good enough for "what's the weather like here".
+
+The legacy `ARIA_SHARE_IP_LOCATION` env var name is still honoured by the
+settings store for users who had it exported from before the package rename.
 """
 
 from __future__ import annotations
@@ -31,9 +34,16 @@ _CACHE_TTL_SECONDS = 60 * 60  # refresh static-ish bits each hour
 
 
 def _system_timezone_name() -> str:
-    """Local timezone, e.g. 'Europe/Amsterdam'. Falls back to UTC offset."""
+    """Local timezone abbrev (e.g. 'CEST', 'PST'). Falls back to UTC offset.
+
+    Uses ``strftime('%Z')`` on an aware datetime rather than the previous
+    ``tzinfo.tzname(naive_dt)``, which was a latent bug: ``tzname()`` expects
+    the datetime it formats to be *aware* of the same timezone. Passing a
+    naive ``datetime.now()`` to an already-aware tzinfo would silently drop
+    the offset or trip the tzinfo implementation.
+    """
     try:
-        return datetime.now().astimezone().tzinfo.tzname(datetime.now()) or _utc_offset()
+        return datetime.now().astimezone().strftime("%Z") or _utc_offset()
     except Exception:  # noqa: BLE001
         return _utc_offset()
 
@@ -82,17 +92,18 @@ def _locale_lang() -> str:
 
 def _ip_location() -> dict[str, str]:
     """Opt-in coarse geolocation via ipapi.co. Honour settings.share_ip_location
-    (toggle from the gear menu) and ARIA_SHARE_IP_LOCATION as a fallback."""
+    (toggle from the gear menu) and FRIDAY_SHARE_IP_LOCATION as a fallback
+    (the pre-rename ARIA_SHARE_IP_LOCATION is also accepted)."""
     try:
-        from aria.core import settings as _settings  # local import to avoid cycles
+        from friday.core import settings as _settings  # local import to avoid cycles
 
         opt_in = bool(_settings.get().share_ip_location)
     except Exception:  # noqa: BLE001 - if settings module breaks, fall back to env
-        opt_in = (os.environ.get("ARIA_SHARE_IP_LOCATION") or "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-        }
+        opt_in = (
+            os.environ.get("FRIDAY_SHARE_IP_LOCATION")
+            or os.environ.get("ARIA_SHARE_IP_LOCATION")
+            or ""
+        ).strip().lower() in {"1", "true", "yes"}
     if not opt_in:
         return {}
     cached = _CACHE.get("ip_location")
