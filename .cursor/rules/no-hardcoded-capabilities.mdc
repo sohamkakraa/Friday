@@ -1,0 +1,64 @@
+---
+description: Friday must solve specific tasks via model reasoning + generic tools, never via task-specific hardcoded tools or vendor integrations.
+alwaysApply: true
+---
+
+# No Hardcoded Capabilities
+
+Friday is a **generic** voice + text agent. Specific tasks (flights, calendar
+events, code reviews, shopping, travel, etc.) must be solved by the realtime
+model reasoning over **generic** primitives — not by adding bespoke tools or
+vendor SDK integrations per task.
+
+## ✅ Allowed primitives (keep, extend)
+
+These are domain-agnostic — every task uses them differently:
+
+- `search_web` / `fetch_url` — generic information retrieval
+- `open_app`, `open_url`, `get_frontmost_app`, `get_current_tab`
+- `run_shell_command`, `read_file`, `write_file`, `list_files`
+- `start_terminal_session`, `send_to_terminal`, `get_terminal_output`
+- `get_clipboard`, `set_clipboard`, `take_screenshot`, `get_system_info`, `get_current_datetime`
+- `request_capability` / `list_capabilities` — generic negotiation, not vendor-specific
+- Settings for **generic** knobs (VAD, models, prices, UI, browser mirror)
+
+## ❌ Forbidden
+
+- Task-specific tools (e.g. `flight_search`, `book_hotel`, `send_email_via_gmail`, `create_calendar_event`)
+- Vendor SDKs wired in to satisfy one workflow (SerpAPI, Skyscanner, OpenTable, etc.)
+- Per-task fields in `Settings` or `system_prompt.txt` (`serpapi_key`, `airbnb_api_token`, `linear_workspace`, …)
+- Per-task branches in the system prompt ("if the user asks about flights, use X")
+
+## ✅ How to add a new capability the right way
+
+1. Ask: can the existing generic tools already do this with better prompting?
+   Usually yes — `search_web` + `fetch_url` + `open_url` cover most lookup
+   and visual-confirmation flows.
+2. If a new primitive is genuinely needed, make sure it is **task-agnostic**.
+   A new `http_request(method, url, headers, body)` is fine; a new
+   `linear_create_issue` is not.
+3. If a third-party integration is unavoidable (e.g. paid data), expose it
+   via `request_capability` at the *generic* level — the user pastes
+   credentials, the model uses `http_request`/`fetch_url` with those creds.
+   Do NOT bake the vendor into a dedicated tool.
+4. Settings only get fields that are agent-wide (model, VAD, voice, browser
+   mirror, location preference). API keys go in a generic `credentials` map
+   or are requested at runtime via `request_capability`.
+
+## ✅ How to remove hardcoding when you find it
+
+- Delete the bespoke tool file.
+- Strip its registration from `ToolExecutor` and `TOOL_DEFINITIONS`.
+- Remove its env vars / settings fields / dialog widgets.
+- Remove any task-specific guidance from `system_prompt.txt`. The system
+  prompt should describe **capabilities** ("you can browse, fetch, run
+  shell, open apps") and **behaviour** ("plan, parallelise, verify"),
+  never **playbooks** ("for flights, use tool X").
+
+## Mental check before merging
+
+> If I removed this code, could the model still complete the task with
+> `search_web` + `fetch_url` + `open_url` + clever prompting?
+>
+> If yes → don't add the code.
+> If no → can I generalise the new tool so 5+ unrelated tasks could use it?
