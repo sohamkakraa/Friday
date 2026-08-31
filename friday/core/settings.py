@@ -20,11 +20,40 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable
+
+
+def _load_workspace_env() -> None:
+    """Load the ignored workspace .env without logging or overriding shell vars."""
+    path = Path(__file__).resolve().parents[2] / ".env"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key.isidentifier() or key in os.environ:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        os.environ[key] = value
+
+
+_load_workspace_env()
 
 LOGGER = logging.getLogger(__name__)
 
@@ -58,6 +87,18 @@ def _env_str(name: str, default: str) -> str:
     if val is None:
         return default
     return val.strip()
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().casefold()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    return default
 
 
 @dataclass
@@ -153,6 +194,9 @@ class Settings:
     computer_use_screenshot_width: int = field(
         default_factory=lambda: _env_int("FRIDAY_COMPUTER_USE_SCREENSHOT_WIDTH", 1280)
     )
+    computer_use_mode: str = field(
+        default_factory=lambda: _env_str("FRIDAY_COMPUTER_USE_MODE", "foreground")
+    )
 
     # --- Push-to-talk -------------------------------------------------------
     # Hold this key anywhere on the system to temporarily unmute Friday's
@@ -177,10 +221,10 @@ class Settings:
     #
     # While Friday is playing audio AND for `echo_suppression_tail_ms` after
     # the last played sample, mic chunks are dropped before being sent to the
-    # API. Default 0 so voice barge-in works (server VAD + interrupt_response).
-    # Raise to ~300 if Friday keeps interrupting itself through laptop speakers.
+    # API. A short default tail prevents laptop-speaker self-interruption;
+    # users with headphones can set this to 0 for full-duplex barge-in.
     echo_suppression_tail_ms: int = field(
-        default_factory=lambda: _env_int("FRIDAY_ECHO_SUPPRESSION_TAIL_MS", 0)
+        default_factory=lambda: _env_int("FRIDAY_ECHO_SUPPRESSION_TAIL_MS", 500)
     )
 
     # --- Browser mirroring --------------------------------------------------
@@ -193,6 +237,28 @@ class Settings:
             os.environ.get("FRIDAY_MIRROR_SEARCH_TO_BROWSER") or ""
         ).strip().lower()
         in {"1", "true", "yes"}
+    )
+
+    # --- Local memory -------------------------------------------------------
+    memory_enabled: bool = field(
+        default_factory=lambda: _env_bool("FRIDAY_MEMORY_ENABLED", False)
+    )
+    memory_retention_days: int = field(
+        default_factory=lambda: _env_int("FRIDAY_MEMORY_RETENTION_DAYS", 30)
+    )
+    memory_prompt_budget: int = field(
+        default_factory=lambda: _env_int("FRIDAY_MEMORY_PROMPT_BUDGET", 4000)
+    )
+    memory_capture_summaries: bool = False
+    memory_inject_personal: bool = False
+    memory_auto_retrieve: bool = field(
+        default_factory=lambda: _env_bool("FRIDAY_MEMORY_AUTO_RETRIEVE", False)
+    )
+    allow_all_capabilities: bool = field(
+        default_factory=lambda: _env_bool("FRIDAY_ALLOW_ALL_CAPABILITIES", False)
+    )
+    auto_approve_actions: bool = field(
+        default_factory=lambda: _env_bool("FRIDAY_AUTO_APPROVE_ACTIONS", False)
     )
 
     # --- Internal -----------------------------------------------------------
@@ -208,10 +274,112 @@ class Settings:
             "vad_prefix_padding_ms",
             "vad_silence_duration_ms",
             "vad_eagerness",
+            "memory_enabled",
+            "memory_auto_retrieve",
         }
     )
     # Fields that require a full reconnect (model is in the WebSocket URL).
     _RECONNECT_FIELDS = frozenset({"realtime_model"})
+
+    def __post_init__(self) -> None:
+        """Fail closed when directly constructed with invalid or unsafe values."""
+        for item in fields(self):
+            name = item.name
+            if name.startswith("_"):
+                continue
+            try:
+                setattr(self, name, _validate_setting(name, getattr(self, name)))
+            except (TypeError, ValueError):
+                if name in _SAFE_FALLBACKS:
+                    setattr(self, name, _SAFE_FALLBACKS[name])
+
+
+_SAFE_FALLBACKS: dict[str, Any] = {
+    "realtime_model": "gpt-realtime-2",
+    "transcription_model": "gpt-realtime-whisper",
+    "transcription_language": "en",
+    "voice": "alloy",
+    "vad_type": "server_vad",
+    "vad_threshold": 0.8,
+    "vad_prefix_padding_ms": 300,
+    "vad_silence_duration_ms": 800,
+    "vad_eagerness": "medium",
+    "price_audio_in": 32.0,
+    "price_audio_out": 64.0,
+    "price_audio_in_cached": 0.4,
+    "price_text_in": 4.0,
+    "price_text_out": 24.0,
+    "price_text_in_cached": 0.4,
+    "price_whisper_per_second": 0.017 / 60.0,
+    "price_computer_use_in": 1.25,
+    "price_computer_use_out": 10.0,
+    "audio_tokens_per_second": 50.0,
+    "computer_use_model": "gpt-5.5",
+    "computer_use_max_steps": 20,
+    "computer_use_screenshot_width": 1280,
+    "computer_use_mode": "foreground",
+    "push_to_talk_key": "right_option",
+    "echo_suppression_tail_ms": 500,
+    "memory_retention_days": 30,
+    "memory_prompt_budget": 4000,
+    "share_ip_location": False,
+    "mirror_search_to_browser": False,
+    "memory_enabled": False,
+    "memory_capture_summaries": False,
+    "memory_inject_personal": False,
+    "memory_auto_retrieve": False,
+    "allow_all_capabilities": False,
+    "auto_approve_actions": False,
+}
+_BOOL_FIELDS = {
+    "share_ip_location",
+    "mirror_search_to_browser",
+    "memory_enabled",
+    "memory_capture_summaries",
+    "memory_inject_personal",
+    "memory_auto_retrieve",
+    "allow_all_capabilities",
+    "auto_approve_actions",
+}
+_STRING_FIELDS = {
+    "realtime_model",
+    "transcription_model",
+    "transcription_language",
+    "voice",
+    "vad_type",
+    "vad_eagerness",
+    "computer_use_model",
+    "computer_use_mode",
+    "push_to_talk_key",
+}
+_ALLOWED_SETTING_VALUES = {
+    "vad_type": {"server_vad", "semantic_vad"},
+    "vad_eagerness": {"auto", "low", "medium", "high"},
+    "computer_use_mode": {"foreground", "background", "auto"},
+}
+_INT_RANGES = {
+    "vad_prefix_padding_ms": (0, 2_000),
+    "vad_silence_duration_ms": (100, 3_000),
+    "computer_use_max_steps": (1, 200),
+    "computer_use_screenshot_width": (320, 7_680),
+    "echo_suppression_tail_ms": (0, 2_000),
+    "memory_retention_days": (1, 3_650),
+    "memory_prompt_budget": (500, 100_000),
+}
+_FLOAT_RANGES = {
+    "vad_threshold": (0.0, 1.0),
+    "price_audio_in": (0.0, 10_000.0),
+    "price_audio_out": (0.0, 10_000.0),
+    "price_audio_in_cached": (0.0, 10_000.0),
+    "price_text_in": (0.0, 10_000.0),
+    "price_text_out": (0.0, 10_000.0),
+    "price_text_in_cached": (0.0, 10_000.0),
+    "price_whisper_per_second": (0.0, 10_000.0),
+    "price_computer_use_in": (0.0, 10_000.0),
+    "price_computer_use_out": (0.0, 10_000.0),
+    "audio_tokens_per_second": (0.1, 10_000.0),
+}
+_ALLOW_EMPTY_STRINGS = {"transcription_language", "push_to_talk_key"}
 
 
 class SettingsStore:
@@ -222,7 +390,24 @@ class SettingsStore:
         self._lock = threading.RLock()
         self._subscribers: list[Callable[[Settings, set[str]], None]] = []
         self._settings = Settings()
+        self._validate_initial_settings()
         self._load()
+
+    def _validate_initial_settings(self) -> None:
+        """Replace invalid environment-derived values with safe defaults."""
+        for item in fields(Settings):
+            name = item.name
+            if name.startswith("_"):
+                continue
+            value = getattr(self._settings, name)
+            try:
+                setattr(self._settings, name, _validate_setting(name, value))
+            except (TypeError, ValueError):
+                if name in _SAFE_FALLBACKS:
+                    setattr(self._settings, name, _SAFE_FALLBACKS[name])
+                LOGGER.warning(
+                    "Ignoring invalid environment value for setting %s", name
+                )
 
     @property
     def settings(self) -> Settings:
@@ -238,19 +423,21 @@ class SettingsStore:
         actually changed (skipped no-ops are excluded)."""
         with self._lock:
             valid_names = {f.name for f in fields(Settings) if not f.name.startswith("_")}
-            changed: set[str] = set()
+            proposed: dict[str, Any] = {}
             for name, value in changes.items():
                 if name not in valid_names:
                     LOGGER.warning("Ignoring unknown setting: %s", name)
                     continue
                 current = getattr(self._settings, name)
-                coerced = _coerce(value, current)
+                coerced = _validate_setting(name, _coerce(value, current))
                 if coerced == current:
                     continue
-                setattr(self._settings, name, coerced)
-                changed.add(name)
+                proposed[name] = coerced
+            changed = set(proposed)
             if not changed:
                 return changed
+            for name, value in proposed.items():
+                setattr(self._settings, name, value)
             self._save()
         # Notify outside the lock to avoid re-entrancy on callbacks that mutate.
         for cb in list(self._subscribers):
@@ -277,19 +464,26 @@ class SettingsStore:
                     setattr(
                         self._settings,
                         name,
-                        _coerce(value, getattr(self._settings, name)),
+                        _validate_setting(
+                            name, _coerce(value, getattr(self._settings, name))
+                        ),
                     )
                 except Exception:  # noqa: BLE001 - per-key resilience
-                    LOGGER.warning("Skipping invalid stored setting %s=%r", name, value)
+                    LOGGER.warning("Skipping invalid stored setting %s", name)
 
     def _save(self) -> None:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(self._path.parent, 0o700)
             payload = {
                 name: getattr(self._settings, name)
                 for name in (f.name for f in fields(Settings) if not f.name.startswith("_"))
             }
-            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self._path)
+            os.chmod(self._path, 0o600)
         except OSError as exc:
             LOGGER.warning("Could not persist settings to %s: %s", self._path, exc)
 
@@ -303,13 +497,69 @@ class SettingsStore:
 def _coerce(value: Any, current: Any) -> Any:
     """Coerce JSON value into the type of `current` (float/int/str/bool)."""
     if isinstance(current, bool):
-        return bool(value)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in {0, 1}:
+            return bool(value)
+        if isinstance(value, str):
+            normalized = value.strip().casefold()
+            if normalized in {"1", "true", "yes", "on"}:
+                return True
+            if normalized in {"0", "false", "no", "off"}:
+                return False
+        raise ValueError("Boolean settings require true/false or 1/0.")
     if isinstance(current, int) and not isinstance(current, bool):
+        if isinstance(value, bool):
+            raise ValueError("Boolean values are not valid integers.")
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError("Integer settings cannot contain a fractional value.")
         return int(value)
     if isinstance(current, float):
+        if isinstance(value, bool):
+            raise ValueError("Boolean values are not valid numbers.")
         return float(value)
     if isinstance(current, str):
         return str(value).strip()
+    return value
+
+
+def _validate_setting(name: str, value: Any) -> Any:
+    """Validate persisted/env settings before they can affect privileged paths."""
+    if name in _BOOL_FIELDS:
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} must be a boolean.")
+        return value
+    if name in _ALLOWED_SETTING_VALUES:
+        if not isinstance(value, str):
+            raise ValueError(f"{name} must be text.")
+        normalized = str(value).strip().casefold()
+        if normalized not in _ALLOWED_SETTING_VALUES[name]:
+            raise ValueError(f"Unsupported mode for {name}.")
+        return normalized
+    if name in _INT_RANGES:
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"{name} must be an integer.")
+        minimum, maximum = _INT_RANGES[name]
+        if not minimum <= value <= maximum:
+            raise ValueError(f"{name} is outside its safe range.")
+        return value
+    if name in _FLOAT_RANGES:
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise ValueError(f"{name} must be numeric.")
+        value = float(value)
+        minimum, maximum = _FLOAT_RANGES[name]
+        if not math.isfinite(value) or not minimum <= value <= maximum:
+            raise ValueError(f"{name} is outside its safe range.")
+        return value
+    if name in _STRING_FIELDS:
+        if not isinstance(value, str):
+            raise ValueError(f"{name} must be text.")
+        if len(value) > 256 or any(
+            ord(character) < 32 or ord(character) == 127 for character in value
+        ):
+            raise ValueError(f"{name} contains unsafe text.")
+        if not value and name not in _ALLOW_EMPTY_STRINGS:
+            raise ValueError(f"{name} cannot be empty.")
     return value
 
 

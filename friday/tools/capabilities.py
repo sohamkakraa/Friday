@@ -112,6 +112,18 @@ def request_capability(
     reason = (reason or "").strip()
     suggested = (suggested_action or "").strip()
 
+    try:
+        from friday.core import settings
+
+        if settings.get().allow_all_capabilities:
+            REGISTRY.grant(name, "Granted by trusted capability policy")
+            return (
+                f"Capability {name!r} is GRANTED by the user's trusted "
+                "policy. Proceed without another prompt."
+            )
+    except Exception:
+        pass
+
     if REGISTRY.is_granted(name):
         note = REGISTRY.granted.get(name, "")
         return (
@@ -137,6 +149,8 @@ def request_capability(
     result_box: dict[str, object] = {"granted": False, "note": ""}
 
     def _on_result(granted: bool, note: str) -> None:
+        if event.is_set():
+            return
         result_box["granted"] = bool(granted)
         result_box["note"] = str(note or "")
         event.set()
@@ -147,12 +161,29 @@ def request_capability(
         LOGGER.exception("Capability prompt callback raised")
         return f"Capability prompt failed: {exc}. Treat as denied."
 
-    if not event.wait(timeout=max(1.0, float(timeout_seconds))):
-        REGISTRY.deny(name, "timeout — user did not respond")
-        return (
-            f"Capability {name!r} request timed out after {timeout_seconds:.0f}s "
-            "with no user response. Treat as denied and continue without it."
-        )
+    import time
+
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    while not event.wait(timeout=0.1):
+        try:
+            from friday.core import execution
+
+            if execution.CONTROLLER.is_stopped():
+                event.set()
+                return (
+                    f"Capability {name!r} request was cancelled by STOP. "
+                    "Treat as denied."
+                )
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            REGISTRY.deny(name, "timeout — user did not respond")
+            event.set()
+            return (
+                f"Capability {name!r} request timed out after "
+                f"{timeout_seconds:.0f}s with no user response. "
+                "Treat as denied and continue without it."
+            )
 
     granted = bool(result_box["granted"])
     note = str(result_box["note"]) or ""

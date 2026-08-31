@@ -1,0 +1,14 @@
+{
+  "originHash" : "372914421e41acaec7086f42c26411224d2fa919916f44bb0ff26a7b6fc4d712",
+  "pins" : [
+    {
+      "identity" : "background-computer-use",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/actuallyepic/background-computer-use.git",
+      "state" : {
+        "revision" : "52116acfe0f2f57174f5e0166881abe944cb6eeb"
+      }
+    }
+  ],
+  "version" : 3
+}

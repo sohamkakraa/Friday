@@ -9,27 +9,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import sys
 import threading
+import time
+from pathlib import Path
 from typing import Any
 
 
 LOGGER = logging.getLogger(__name__)
-# A dedicated logger for the back-and-forth so users can grep the transcript while Friday
-# is running (`python3 main.py | tee friday.log` is the easy path). Each line is a single
-# turn-fragment or event; `_TranscriptAggregator` collapses streamed deltas into one
-# completed user/friday message per turn.
+# Content-free operational logger. Raw transcripts stay in the in-memory UI and
+# are never written to logs by default.
 CONVERSATION = logging.getLogger("friday.conversation")
 
 
 class _TranscriptAggregator:
-    """Accumulate streamed transcript deltas per speaker and log full lines on done.
-
-    The realtime API streams transcripts as many small deltas. Logging each delta
-    floods the terminal; instead we buffer per-speaker text and emit one `[USER]` /
-    `[FRIDAY]` line per turn when `finalize` fires.
-    """
+    """Count streamed transcript characters without persisting their content."""
 
     def __init__(self) -> None:
         self._buffers: dict[str, list[str]] = {"user": [], "friday": []}
@@ -47,8 +43,9 @@ class _TranscriptAggregator:
         self._buffers[key] = []
         if not merged:
             return
-        tag = "[USER]" if key == "user" else "[FRIDAY]"
-        CONVERSATION.info("%s %s", tag, merged)
+        CONVERSATION.info(
+            "[TRANSCRIPT] speaker=%s characters=%d", key, len(merged)
+        )
 
 
 def _summarize_tool_args(args: dict[str, Any], max_len: int = 60) -> str:
@@ -58,10 +55,14 @@ def _summarize_tool_args(args: dict[str, Any], max_len: int = 60) -> str:
     parts: list[str] = []
     for key, value in args.items():
         if isinstance(value, str):
-            shown = value if len(value) <= 32 else value[:29] + "…"
-            parts.append(f"{key}={shown!r}")
+            shown = f"[text:{len(value)}]"
+        elif isinstance(value, (list, tuple, set, dict)):
+            shown = f"[{type(value).__name__}:{len(value)}]"
+        elif isinstance(value, (bool, int, float)) or value is None:
+            shown = repr(value)
         else:
-            parts.append(f"{key}={value!r}")
+            shown = f"[{type(value).__name__}]"
+        parts.append(f"{key}={shown}")
     rendered = ", ".join(parts)
     if len(rendered) > max_len:
         rendered = rendered[: max_len - 1] + "…"
@@ -106,8 +107,13 @@ async def voice_loop(
         INPUT_TRANSCRIPTION_MODEL as _INPUT_TRANSCRIPTION_MODEL,
     )
     from friday.core import tool_history
+    from friday.core.telemetry import TELEMETRY
     running_loop = asyncio.get_running_loop()
     transcript_log = _TranscriptAggregator()
+    e2e_screenshot_dir = os.environ.get(
+        "FRIDAY_E2E_SCREENSHOT_DIR", ""
+    ).strip()
+    e2e_screenshot_counts = {"user": 0, "friday": 0}
     overlay.status_signal.emit("thinking")
 
     def push_cost_label() -> None:
@@ -150,21 +156,50 @@ async def voice_loop(
                 LOGGER.exception("Failed to record computer-use usage")
 
         _cu.set_cost_callback(_on_computer_use_usage)
+
+        def _on_computer_use_progress(event: dict[str, Any]) -> None:
+            try:
+                from friday.core import execution as _execution
+
+                event_type = str(event.get("type") or "computer.progress")
+                summary = str(
+                    event.get("summary")
+                    or event.get("reason")
+                    or event_type.replace(".", " ")
+                )
+                status = str(event.get("status") or "running")
+                _execution.STORE.add_evidence(
+                    summary=f"{event_type}: {summary}"[:240],
+                    status=status,
+                )
+                if event_type == "approval.requested":
+                    _execution.STORE.set_run_status(
+                        _execution.RunStatus.AWAITING_APPROVAL
+                    )
+                elif event_type == "approval.resolved" and event.get("approved"):
+                    _execution.STORE.set_run_status(_execution.RunStatus.RUNNING)
+                elif event_type == "session.cancelled":
+                    _execution.STORE.set_run_status(
+                        _execution.RunStatus.CANCELLED
+                    )
+            except Exception:  # noqa: BLE001
+                LOGGER.exception("Failed to record computer-use progress")
+
+        _cu.set_progress_callback(_on_computer_use_progress)
     except Exception as exc:  # noqa: BLE001
         LOGGER.warning("Could not wire computer-use cost callback: %s", exc)
 
     try:
         await client.connect()
         overlay.status_signal.emit("listening")
+        CONVERSATION.info("[STATUS] realtime connected")
 
         # Mic-chunk callback. Called from sounddevice's audio thread for every
         # captured PCM16 chunk. When muted we ALSO stop the device entirely
         # (see `apply_mute_state` below) so this callback only runs when
         # streaming is intended; the extra mute_flag check is belt-and-braces.
-        from friday.ui.overlay import MUTE_UI_ENABLED
-
-        def send_mic_chunk(b64: str) -> None:
-            if MUTE_UI_ENABLED and mute_flag.is_set():
+        async def send_mic_chunk(b64: str) -> None:
+            if mute_flag.is_set():
                 return
             # Self-echo gate: drop mic chunks while Friday's own TTS is coming
             # out of the speakers. Without this, the laptop mic captures
@@ -186,42 +221,62 @@ async def voice_loop(
                 cost_tracker.add_whisper_audio_bytes(decoded_len)
             except Exception:  # noqa: BLE001 - never break audio path
                 pass
-            future = asyncio.run_coroutine_threadsafe(client.send_audio(b64), running_loop)
-            def log_send_failure(completed: asyncio.Future[Any]) -> None:
-                if completed.cancelled():
-                    return
-                exc = completed.exception()
-                if exc is not None:
-                    LOGGER.debug("Mic audio send failed: %s", exc)
+            try:
+                await client.send_audio(b64)
+            except Exception as exc:  # noqa: BLE001 - keep capture resilient
+                LOGGER.debug("Mic audio send failed: %s", exc)
 
-            future.add_done_callback(log_send_failure)
+        # Muting stops the device, not only provider transmission. Friday starts
+        # muted and capture begins only after an explicit UI/PTT action.
+        capture_state = {"running": False}
 
-        if MUTE_UI_ENABLED:
-            # Bridge the Qt-thread mute_flag onto the audio device. When the user
-            # mutes, the InputStream is stopped — no PCM is read from the mic.
-            capture_state = {"running": False}
-
-            def apply_mute_state() -> None:
-                should_run = not mute_flag.is_set()
-                if should_run and not capture_state["running"]:
+        def apply_mute_state() -> None:
+            should_run = not mute_flag.is_set()
+            if should_run and not capture_state["running"]:
+                try:
                     audio.start_capture(on_chunk_callback=send_mic_chunk)
                     capture_state["running"] = True
-                    LOGGER.info("Mic capture started (unmuted)")
-                elif (not should_run) and capture_state["running"]:
-                    audio.stop_capture()
+                    LOGGER.info("Mic capture started")
+                except Exception as exc:  # noqa: BLE001
                     capture_state["running"] = False
-                    LOGGER.info("Mic capture stopped (muted)")
+                    mute_flag.set()
+                    LOGGER.error("Microphone capture could not start: %s", exc)
+                    overlay.external_mute_request.emit(True)
+                    overlay.status_signal.emit("needs_attention")
+                    overlay.transcript_signal.emit(
+                        "Microphone could not start. Check macOS Microphone "
+                        "permission and the selected input device.",
+                        "friday",
+                    )
+                    overlay.transcript_done_signal.emit("friday")
+            elif (not should_run) and capture_state["running"]:
+                audio.stop_capture()
+                capture_state["running"] = False
+                LOGGER.info("Mic capture stopped")
 
-            def schedule_mute_apply() -> None:
-                running_loop.call_soon_threadsafe(apply_mute_state)
+        def schedule_mute_apply() -> None:
+            running_loop.call_soon_threadsafe(apply_mute_state)
 
-            overlay._friday_apply_mute_callback = schedule_mute_apply  # type: ignore[attr-defined]
+        overlay.set_mute_apply_handler(schedule_mute_apply)
+        apply_mute_state()
+        if os.environ.get("FRIDAY_E2E_AUTO_UNMUTE", "").strip() == "1":
+            mute_flag.clear()
+            overlay.external_mute_request.emit(False)
             apply_mute_state()
-        else:
-            audio.start_capture(on_chunk_callback=send_mic_chunk)
-            LOGGER.info("Mic capture started (always on)")
+        if os.environ.get("FRIDAY_E2E_AUTO_EXPAND", "").strip() == "1":
+            overlay.external_expand_request.emit(True)
+            if e2e_screenshot_dir:
+                overlay.e2e_screenshot_signal.emit(
+                    str(Path(e2e_screenshot_dir) / "before.png")
+                )
+
+        assistant_audio_state = {"started": False, "chunks": 0}
 
         async def on_audio_delta(pcm_bytes: bytes) -> None:
+            assistant_audio_state["chunks"] += 1
+            if not assistant_audio_state["started"]:
+                assistant_audio_state["started"] = True
+                CONVERSATION.info("[AUDIO] assistant playback started")
             audio.play_audio(pcm_bytes)
             level = compute_rms_level(pcm_bytes)
             overlay.audio_level_signal.emit(level)
@@ -234,6 +289,15 @@ async def voice_loop(
         async def on_transcript_done(speaker: str) -> None:
             overlay.transcript_done_signal.emit(speaker or "")
             transcript_log.finalize(speaker or "")
+            key = "user" if speaker == "user" else "friday"
+            if e2e_screenshot_dir:
+                e2e_screenshot_counts[key] += 1
+                overlay.e2e_screenshot_signal.emit(
+                    str(
+                        Path(e2e_screenshot_dir)
+                        / f"{key}-{e2e_screenshot_counts[key]}.png"
+                    )
+                )
 
         # Track in-flight tool calls (call_id → fn_name) so the overlay can
         # display live parallelism. Updates are pushed via tools_inflight_signal
@@ -248,7 +312,27 @@ async def voice_loop(
             fn_name: str,
             args: dict[str, Any],
             response_id: str = "",
+            turn_generation: int | None = None,
         ) -> None:
+            from friday.core import execution
+
+            generation = (
+                client.turn_generation
+                if turn_generation is None
+                else int(turn_generation)
+            )
+            if not client.is_turn_current(generation):
+                return
+            tool_started = time.perf_counter()
+            TELEMETRY.emit(
+                "tool.lifecycle",
+                tool=fn_name,
+                call_id=call_id,
+                response_id=response_id,
+                generation=generation,
+                status="started",
+                queue_depth=len(inflight_tools) + 1,
+            )
             overlay.status_signal.emit("thinking")
             try:
                 summary_args = _summarize_tool_args(args)
@@ -256,7 +340,60 @@ async def voice_loop(
                 summary_args = ""
             label = f"{fn_name}({summary_args})" if summary_args else fn_name
             overlay.tool_signal.emit(label)
-            CONVERSATION.info("[TOOL] %s", label)
+            CONVERSATION.info("[TOOL] name=%s call_id=%s", fn_name, call_id)
+
+            plan_tools = {"propose_execution_plan", "update_execution_step"}
+            if fn_name == "propose_execution_plan":
+                # A fresh, current user turn may legitimately begin with a
+                # plan after STOP/correction invalidated the previous turn.
+                execution.CONTROLLER.reset()
+            active_before = execution.STORE.active_run()
+            active = active_before
+            if fn_name not in plan_tools:
+                new_implicit = active_before is None or active_before.status in {
+                    execution.RunStatus.COMPLETED,
+                    execution.RunStatus.FAILED,
+                    execution.RunStatus.CANCELLED,
+                }
+                active = execution.STORE.ensure_implicit_run(
+                    title=fn_name.replace("_", " ").title()
+                )
+                if new_implicit:
+                    execution.CONTROLLER.reset()
+                current = next(
+                    (
+                        step
+                        for step in active.steps
+                        if step.step_id == active.current_step_id
+                        and step.status
+                        not in execution.TERMINAL_STEP_STATUSES
+                    ),
+                    None,
+                )
+                running = current or next(
+                    (
+                        step
+                        for step in active.steps
+                        if step.status == execution.StepStatus.RUNNING
+                    ),
+                    None,
+                )
+                pending = running or next(
+                    (
+                        step
+                        for step in active.steps
+                        if step.status == execution.StepStatus.PENDING
+                    ),
+                    None,
+                )
+                step_id = pending.step_id if pending else ""
+                if step_id and pending.status != execution.StepStatus.RUNNING:
+                    execution.STORE.update_step(
+                        step_id, status=execution.StepStatus.RUNNING
+                    )
+            else:
+                step_id = ""
+
             inflight_tools[call_id] = fn_name
             _push_inflight()
             history_id = tool_history.LOG.start(
@@ -264,56 +401,201 @@ async def voice_loop(
                 response_id=response_id,
                 name=fn_name,
                 args_preview=summary_args,
+                run_id=active.run_id if active is not None else "",
+                step_id=step_id,
             )
+            if fn_name not in plan_tools:
+                execution.STORE.add_evidence(
+                    step_id=step_id,
+                    tool_entry_id=history_id,
+                    summary=label,
+                    status="running",
+                )
+            result = ""
+            was_cancelled = False
             try:
-                # Execute the (sync) tool in a worker thread so the asyncio
-                # event loop is free to dispatch the next parallel tool call
-                # without waiting for this one. Without this, two slow HTTP
-                # tools queued in the same response would still execute
-                # sequentially because the synchronous body would block the
-                # loop's single thread.
-                result = await asyncio.to_thread(tool_executor.execute, fn_name, args)
+                if fn_name not in plan_tools:
+                    runnable = await asyncio.to_thread(
+                        execution.CONTROLLER.wait_until_runnable
+                    )
+                    if not runnable:
+                        result = "Error: execution cancelled before tool start."
+                    else:
+                        result = await asyncio.to_thread(
+                            tool_executor.execute, fn_name, args
+                        )
+                else:
+                    result = await asyncio.to_thread(
+                        tool_executor.execute, fn_name, args
+                    )
+            except asyncio.CancelledError:
+                was_cancelled = True
+                result = "Error: tool cancelled by user."
             finally:
+                if not client.is_turn_current(generation):
+                    was_cancelled = True
+                    result = "Error: stale tool result discarded after interruption."
                 inflight_tools.pop(call_id, None)
                 _push_inflight()
-            tool_history.LOG.finish(history_id, result=result or "")
-            preview = (result or "").strip().replace("\n", " ⏎ ")
-            if len(preview) > 240:
-                preview = preview[:237] + "…"
-            if preview:
-                CONVERSATION.info("[TOOL→] %s", preview)
-            await client.send_tool_result(call_id, result)
+                tool_history.LOG.finish(history_id, result=result or "")
+                if fn_name not in plan_tools:
+                    evidence_status = (
+                        "cancelled"
+                        if was_cancelled
+                        else "error"
+                        if (result or "").lower().startswith(("error", "failed"))
+                        else "ok"
+                    )
+                    execution.STORE.add_evidence(
+                        step_id=step_id,
+                        tool_entry_id=history_id,
+                        summary=(result or label)[:240],
+                        status=evidence_status,
+                    )
+                    if (
+                        active is not None
+                        and active.implicit
+                        and not inflight_tools
+                        and step_id
+                    ):
+                        latest = execution.STORE.active_run()
+                        failed_any = bool(
+                            latest
+                            and any(
+                                evidence.status in {"error", "cancelled"}
+                                for step in latest.steps
+                                for evidence in step.evidence
+                            )
+                        )
+                        execution.STORE.update_step(
+                            step_id,
+                            status=(
+                                execution.StepStatus.CANCELLED
+                                if was_cancelled
+                                else execution.StepStatus.FAILED
+                                if failed_any
+                                else execution.StepStatus.COMPLETED
+                            ),
+                            summary=(result or "")[:180],
+                            verification=(
+                                execution.VerificationStatus.UNVERIFIED
+                                if not failed_any
+                                else execution.VerificationStatus.FAILED
+                            ),
+                        )
+                TELEMETRY.emit(
+                    "tool.lifecycle",
+                    tool=fn_name,
+                    call_id=call_id,
+                    response_id=response_id,
+                    generation=generation,
+                    status=(
+                        "cancelled"
+                        if was_cancelled
+                        else "error"
+                        if (result or "").lower().startswith(
+                            ("error", "failed", "rejected")
+                        )
+                        else "ok"
+                    ),
+                    duration_ms=int(
+                        (time.perf_counter() - tool_started) * 1_000
+                    ),
+                    queue_depth=len(inflight_tools),
+                )
+            if was_cancelled:
+                return
+            CONVERSATION.info(
+                "[TOOL RESULT] name=%s call_id=%s characters=%d",
+                fn_name,
+                call_id,
+                len(result or ""),
+            )
+            await client.send_tool_result(
+                call_id,
+                result,
+                response_id=response_id,
+                turn_generation=generation,
+            )
 
         async def on_speech_started(*_args: Any) -> None:
+            from friday.core import execution
+            from friday.core.process_supervisor import SUPERVISOR
+
             audio.stop_playback()
             ms_played = audio.get_audio_duration_ms()
             LOGGER.debug("User interruption after %s ms of assistant audio", ms_played)
+            execution.CONTROLLER.stop()
+            SUPERVISOR.cancel_all()
+            client.cancel_all_tool_tasks()
+            try:
+                from friday.tools import computer_use as _cu
+
+                _cu.cancel_all()
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("computer_use interruption failed: %s", exc)
             await client.cancel_active_response()
             audio.reset_playback_counter()
             overlay.status_signal.emit("listening")
 
         async def emergency_stop() -> int:
             """Cancel speech, tools, and Computer Use — wired to the STOP button."""
+            from friday.core import execution
+            from friday.core.process_supervisor import SUPERVISOR
+
+            mute_flag.set()
+            audio.stop_capture()
+            capture_state["running"] = False
+            await audio.drain_capture_callbacks(timeout=0.2)
             audio.stop_playback()
             audio.reset_playback_counter()
+            execution.CONTROLLER.stop()
             try:
                 from friday.tools import computer_use as _cu
 
                 _cu.cancel_all()
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("computer_use.cancel_all failed: %s", exc)
+            SUPERVISOR.cancel_all()
             tools_cancelled = client.cancel_all_tool_tasks()
+            TELEMETRY.emit(
+                "execution.stop",
+                generation=client.turn_generation,
+                cancelled_count=tools_cancelled,
+                status="requested",
+            )
             await client.cancel_active_response()
             overlay.status_signal.emit("listening")
             return tools_cancelled
 
-        overlay._friday_emergency_stop = emergency_stop  # type: ignore[attr-defined]
+        overlay.set_emergency_stop_handler(emergency_stop)
 
         async def on_speech_stopped() -> None:
             overlay.status_signal.emit("thinking")
 
         async def on_response_done() -> None:
+            if assistant_audio_state["started"]:
+                CONVERSATION.info(
+                    "[AUDIO] assistant playback completed chunks=%d",
+                    assistant_audio_state["chunks"],
+                )
+            assistant_audio_state["started"] = False
+            assistant_audio_state["chunks"] = 0
             audio.reset_playback_counter()
+            if (
+                not mute_flag.is_set()
+                and os.environ.get(
+                    "FRIDAY_E2E_KEEP_MIC_OPEN", ""
+                ).strip()
+                != "1"
+            ):
+                mute_flag.set()
+                audio.stop_capture()
+                capture_state["running"] = False
+                overlay.external_mute_request.emit(True)
+                CONVERSATION.info(
+                    "[STATUS] one-shot listening complete — mic muted"
+                )
             overlay.status_signal.emit("listening")
 
         async def on_status_change(status: str) -> None:
@@ -340,17 +622,55 @@ async def voice_loop(
             )
             push_cost_label()
 
-        await client.listen(
-            on_audio_delta=on_audio_delta,
-            on_transcript_delta=on_transcript_delta,
-            on_transcript_done=on_transcript_done,
-            on_tool_call=on_tool_call,
-            on_speech_started=on_speech_started,
-            on_speech_stopped=on_speech_stopped,
-            on_response_done=on_response_done,
-            on_status_change=on_status_change,
-            on_usage=on_usage,
-        )
+        reconnect_attempt = 0
+        while not client.closing:
+            try:
+                await client.listen(
+                    on_audio_delta=on_audio_delta,
+                    on_transcript_delta=on_transcript_delta,
+                    on_transcript_done=on_transcript_done,
+                    on_tool_call=on_tool_call,
+                    on_speech_started=on_speech_started,
+                    on_speech_stopped=on_speech_stopped,
+                    on_response_done=on_response_done,
+                    on_status_change=on_status_change,
+                    on_usage=on_usage,
+                )
+                if client.closing:
+                    break
+                raise ConnectionError("Realtime connection closed.")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - bounded reconnect loop
+                if client.closing:
+                    break
+                reconnect_attempt += 1
+                delay = min(30.0, float(2 ** min(reconnect_attempt - 1, 5)))
+                LOGGER.warning(
+                    "Realtime transport lost; reconnecting in %.1fs: %s",
+                    delay,
+                    type(exc).__name__,
+                )
+                TELEMETRY.emit(
+                    "session.reconnect",
+                    retry=reconnect_attempt,
+                    status="waiting",
+                    error_code=type(exc).__name__,
+                )
+                overlay.status_signal.emit("reconnecting")
+                from friday.core import execution as _reconnect_execution
+
+                _reconnect_execution.CONTROLLER.stop()
+                try:
+                    from friday.core.process_supervisor import SUPERVISOR
+
+                    SUPERVISOR.cancel_all()
+                except Exception:  # noqa: BLE001
+                    pass
+                await asyncio.sleep(delay)
+                await client.reconnect()
+                reconnect_attempt = 0
+                overlay.status_signal.emit("listening")
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - launcher should surface backend errors to UI/logs
@@ -407,6 +727,61 @@ if __name__ == "__main__":
 
     loop = asyncio.new_event_loop()
 
+    # Persist one redacted episode per terminal execution run. Consolidation
+    # runs off the Qt/Realtime threads and never stores raw transcripts.
+    from friday.core import execution as _memory_execution
+    from friday.core import settings as _memory_settings
+
+    _remembered_run_ids: set[str] = set()
+    _memory_lock = threading.Lock()
+
+    def _persist_terminal_run() -> None:
+        memory_config = _memory_settings.get()
+        if not (
+            memory_config.memory_enabled
+            and memory_config.memory_capture_summaries
+        ):
+            return
+        run = _memory_execution.STORE.active_run()
+        if run is None or run.status not in {
+            _memory_execution.RunStatus.COMPLETED,
+            _memory_execution.RunStatus.FAILED,
+            _memory_execution.RunStatus.CANCELLED,
+        }:
+            return
+        with _memory_lock:
+            if run.run_id in _remembered_run_ids:
+                return
+            _remembered_run_ids.add(run.run_id)
+
+        def save() -> None:
+            try:
+                from friday.core.memory_consolidator import consolidate_run
+                from friday.core.memory_store import get_store
+
+                consolidate_run(
+                    get_store(), run, memory_config.memory_retention_days
+                )
+            except Exception:
+                LOGGER.exception("Could not consolidate execution memory")
+
+        threading.Thread(target=save, daemon=True).start()
+
+    _memory_execution.STORE.subscribe(_persist_terminal_run)
+    if _memory_settings.get().memory_enabled:
+        def _purge_expired_memory() -> None:
+            try:
+                from friday.core.memory_store import get_store
+
+                get_store().purge_expired()
+            except Exception:
+                LOGGER.exception("Could not purge expired memory")
+
+        threading.Thread(
+            target=_purge_expired_memory,
+            daemon=True,
+        ).start()
+
     # Thread-safe mute flag — only used when the mic-pill mute UI is enabled.
     mute_flag = threading.Event()
     if MUTE_UI_ENABLED:
@@ -423,7 +798,7 @@ if __name__ == "__main__":
             else:
                 mute_flag.clear()
                 CONVERSATION.info("[STATUS] mic unmuted — capture starting, whisper resuming")
-            apply_callback = getattr(overlay, "_friday_apply_mute_callback", None)
+            apply_callback = overlay.mute_apply_handler()
             if callable(apply_callback):
                 try:
                     apply_callback()
@@ -437,12 +812,13 @@ if __name__ == "__main__":
     # ---- Emergency STOP — speech, tools, and Computer Use ----------------
     def _on_stop_all_requested() -> None:
         # Stop local TTS immediately even if the asyncio loop is not ready yet.
+        overlay.cancel_pending_prompts()
         try:
             audio.stop_playback()
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("stop_playback failed: %s", exc)
 
-        stop_coro = getattr(overlay, "_friday_emergency_stop", None)
+        stop_coro = overlay.emergency_stop_handler()
         if loop.is_running() and stop_coro is not None:
             future = asyncio.run_coroutine_threadsafe(stop_coro(), loop)
 
@@ -481,6 +857,7 @@ if __name__ == "__main__":
             _ptt_state["prior_muted"] = overlay.is_muted()
             if overlay.is_muted():
                 overlay.external_mute_request.emit(False)
+            overlay.status_signal.emit("listening")
 
         def _on_ptt_release() -> None:
             prior = _ptt_state.get("prior_muted")
@@ -496,15 +873,21 @@ if __name__ == "__main__":
                 hotkey=_ptt_key,
             )
             _ptt_listener.start()
-            _friendly = {
-                "right_option": "Right Option (⌥)",
-                "right_cmd": "Right Cmd (⌘)",
-                "caps_lock": "Caps Lock",
-            }.get(_ptt_key, _ptt_key.upper())
-            CONVERSATION.info(
-                "[STATUS] push-to-talk armed on %s — hold to speak, release to mute",
-                _friendly,
-            )
+            if _ptt_listener.is_running():
+                _friendly = {
+                    "right_option": "Right Option (⌥)",
+                    "right_cmd": "Right Cmd (⌘)",
+                    "caps_lock": "Caps Lock",
+                }.get(_ptt_key, _ptt_key.upper())
+                CONVERSATION.info(
+                    "[STATUS] push-to-talk armed on %s — hold to speak, release to mute",
+                    _friendly,
+                )
+            else:
+                LOGGER.warning(
+                    "Push-to-talk could not start; use the mic control until "
+                    "Input Monitoring and the configured key are available."
+                )
 
     # Wire the composer's submit signal from the Qt main thread (not the asyncio
     # thread). PyQt6 cross-thread connections to a plain Python callable are
@@ -523,7 +906,20 @@ if __name__ == "__main__":
         overlay.transcript_signal.emit(cleaned, "user")
         overlay.transcript_done_signal.emit("user")
         overlay.status_signal.emit("thinking")
-        CONVERSATION.info("[USER:typed] %s", cleaned)
+        from friday.core import execution as _typed_execution
+        from friday.core.process_supervisor import SUPERVISOR as _typed_supervisor
+
+        _typed_execution.CONTROLLER.stop()
+        overlay.cancel_pending_prompts("Superseded by a new user request")
+        _typed_supervisor.cancel_all()
+        client.cancel_all_tool_tasks()
+        try:
+            from friday.tools import computer_use as _typed_cu
+
+            _typed_cu.cancel_all()
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("Typed interruption computer-use stop failed: %s", exc)
+        CONVERSATION.info("[USER:typed] characters=%d", len(cleaned))
         future = asyncio.run_coroutine_threadsafe(
             client.send_user_text(cleaned), loop
         )
@@ -612,6 +1008,32 @@ if __name__ == "__main__":
 
     overlay.history_requested.connect(_open_history_dialog)
 
+    memory_dialog_state: dict[str, Any] = {"dialog": None}
+
+    def _open_memory_dialog() -> None:
+        from friday.ui.memory_dialog import MemoryDialog
+
+        dlg = memory_dialog_state.get("dialog")
+        if dlg is None:
+            try:
+                dlg = MemoryDialog(parent=overlay)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.error("Memory dialog could not open: %s", exc)
+                overlay.status_signal.emit("needs_attention")
+                overlay.transcript_signal.emit(
+                    "Memory could not be opened. The encrypted database was "
+                    "preserved; check Keychain access.",
+                    "friday",
+                )
+                overlay.transcript_done_signal.emit("friday")
+                return
+            memory_dialog_state["dialog"] = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    overlay.memory_requested.connect(_open_memory_dialog)
+
     # Capability prompt bridge — the request_capability tool fires this from
     # the asyncio thread; we hop onto the Qt thread via the overlay's signal
     # and stash the resolver so the user's Grant/Deny click can answer the
@@ -627,10 +1049,10 @@ if __name__ == "__main__":
 
         def _logged_resolver(granted: bool, note: str) -> None:
             CONVERSATION.info(
-                "[CAPABILITY%s] %s%s",
+                "[CAPABILITY%s] name=%s note_chars=%d",
                 "✓" if granted else "✗",
                 name,
-                f" — {note}" if note else "",
+                len(note or ""),
             )
             try:
                 resolver(granted, note)
@@ -640,13 +1062,39 @@ if __name__ == "__main__":
         overlay.register_capability_resolver(request_id, _logged_resolver)
         overlay.capability_request_signal.emit(request_id, name, reason, suggested)
         CONVERSATION.info(
-            "[CAPABILITY?] %s — %s%s",
+            "[CAPABILITY?] name=%s reason_chars=%d suggested_chars=%d",
             name,
-            reason or "(no reason)",
-            f"  ·  suggested: {suggested}" if suggested else "",
+            len(reason or ""),
+            len(suggested or ""),
         )
 
     _capabilities.set_prompt_callback(_prompt_capability_from_async)
+
+    # Execution approval bridge. Unlike capability grants, these approvals are
+    # exact and single-use: the proposed plan/action is queued in the execution
+    # sheet and its resolver is consumed after one decision.
+    from friday.core import execution as _execution
+
+    def _prompt_execution_approval(
+        request_id: str,
+        title: str,
+        reason: str,
+        risk: str,
+        target: str,
+        resolver: Any,
+    ) -> None:
+        overlay.register_execution_approval_resolver(request_id, resolver)
+        overlay.execution_approval_request_signal.emit(
+            request_id, title, reason, risk, target
+        )
+        CONVERSATION.info(
+            "[APPROVAL?] risk=%s title_chars=%d target_chars=%d",
+            risk,
+            len(title or ""),
+            len(target or ""),
+        )
+
+    _execution.CONTROLLER.set_approval_prompt(_prompt_execution_approval)
 
     thread = threading.Thread(
         target=start_async_loop,
@@ -660,9 +1108,17 @@ if __name__ == "__main__":
     def _tick_cost_label() -> None:
         from friday.core.realtime_client import REALTIME_MODEL, INPUT_TRANSCRIPTION_MODEL
         snap = cost_tracker.snapshot()
-        label = (
-            f"{REALTIME_MODEL} + {INPUT_TRANSCRIPTION_MODEL}  ·  ${snap.usd_total:.4f}"
-        )
+        if snap.computer_use_usd > 0:
+            label = (
+                f"{REALTIME_MODEL} + {INPUT_TRANSCRIPTION_MODEL} + computer-use"
+                f"  ·  ${snap.usd_total:.4f}"
+                f" (CU ${snap.computer_use_usd:.4f})"
+            )
+        else:
+            label = (
+                f"{REALTIME_MODEL} + {INPUT_TRANSCRIPTION_MODEL}"
+                f"  ·  ${snap.usd_total:.4f}"
+            )
         overlay.cost_signal.emit(label, snap.usd_total)
 
     cost_label_timer = QTimer()
@@ -678,6 +1134,12 @@ if __name__ == "__main__":
         shutdown_state["started"] = True
 
         overlay.status_signal.emit("idle")
+        from friday.core import execution as _shutdown_execution
+        from friday.core.process_supervisor import SUPERVISOR as _shutdown_supervisor
+
+        _shutdown_execution.CONTROLLER.stop()
+        _shutdown_supervisor.cancel_all()
+        client.cancel_all_tool_tasks()
         audio.stop_capture()
         audio.stop_playback()
         if _ptt_listener is not None:

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Friday Electron Fixture</title>
+    <style>
+      :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+      body { margin: 0; padding: 28px; }
+      main { max-width: 680px; margin: 0 auto; }
+      label { display: block; margin: 16px 0 6px; font-weight: 600; }
+      input, textarea, button { font: inherit; }
+      input, textarea { box-sizing: border-box; width: 100%; padding: 9px 11px; }
+      button { margin-top: 14px; padding: 8px 13px; }
+      [role="listbox"] { border: 1px solid currentColor; border-radius: 8px; margin-top: 10px; padding: 6px; }
+      [role="option"] { padding: 9px; border-radius: 5px; }
+      [role="option"][aria-selected="true"] { outline: 2px solid currentColor; }
+      #receipt { margin-top: 18px; font-family: ui-monospace, monospace; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Electron messaging fixture</h1>
+      <label for="search">Find a person</label>
+      <input id="search" aria-label="Find a person" autocomplete="off" />
+      <div id="people" role="listbox" aria-label="People">
+        <div role="option" tabindex="0" data-id="frank-smith" aria-label="Frank Smith" aria-selected="false">Frank Smith</div>
+        <div role="option" tabindex="0" data-id="frank-jones" aria-label="Frank Jones" aria-selected="false">Frank Jones</div>
+        <div role="option" tabindex="0" data-id="sarah-lee" aria-label="Sarah Lee" aria-selected="false">Sarah Lee</div>
+      </div>
+      <label for="message">Message</label>
+      <textarea id="message" aria-label="Message" rows="4"></textarea>
+      <button id="send" type="button">Send once</button>
+      <div id="receipt" role="status" aria-live="polite">Nothing sent</div>
+    </main>
+    <script>
+      const state = { selected: "", text: "", sentCount: 0, lastRecipient: "", lastText: "" };
+      const search = document.querySelector("#search");
+      const message = document.querySelector("#message");
+      const receipt = document.querySelector("#receipt");
+      const options = [...document.querySelectorAll('[role="option"]')];
+
+      function persist() { window.fixture.persist(state); }
+      function select(option) {
+        options.forEach((item) => item.setAttribute("aria-selected", String(item === option)));
+        state.selected = option.dataset.id;
+        receipt.textContent = `Selected ${option.textContent}`;
+        persist();
+      }
+      options.forEach((option) => {
+        option.addEventListener("click", () => select(option));
+        option.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") select(option);
+        });
+      });
+      search.addEventListener("input", () => {
+        const query = search.value.toLowerCase();
+        options.forEach((option) => {
+          option.hidden = !option.textContent.toLowerCase().includes(query);
+        });
+      });
+      message.addEventListener("input", () => {
+        state.text = message.value;
+        persist();
+      });
+      document.querySelector("#send").addEventListener("click", () => {
+        if (!state.selected || !message.value) {
+          receipt.textContent = "Recipient and message are required";
+          return;
+        }
+        state.sentCount += 1;
+        state.lastRecipient = state.selected;
+        state.lastText = message.value;
+        receipt.textContent = `Sent ${state.sentCount}: ${state.lastText} to ${state.lastRecipient}`;
+        persist();
+      });
+      persist();
+    </script>
+  </body>
+</html>

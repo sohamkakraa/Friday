@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Callable
 
 import websockets
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE = ROOT.parents[1]
@@ -30,7 +31,7 @@ RESULTS_PATH = ROOT / "tests" / "test_results.txt"
 sys.path.insert(0, str(ROOT))
 
 
-class TestRunner:
+class HarnessRunner:
     """Small test harness that records detailed per-test output."""
 
     def __init__(self) -> None:
@@ -124,6 +125,7 @@ def test_syntax_compile() -> None:
     print(f"Checked {len(files)} Python files.")
 
 
+@pytest.mark.live
 def test_tool_layer() -> None:
     from friday.tools.filesystem import find_files, get_current_datetime as fs_get_current_datetime, list_files
     from friday.tools.system import get_current_datetime, run_shell_command
@@ -206,6 +208,7 @@ async def websocket_check() -> bool:
         return True
 
 
+@pytest.mark.live
 def test_websocket() -> None:
     try:
         result = asyncio.run(websocket_check())
@@ -216,14 +219,26 @@ def test_websocket() -> None:
 
 
 def test_tool_executor_dispatch() -> None:
+    from friday.core import execution
     from friday.core.tool_executor import ToolExecutor
 
+    def approve_for_test(
+        _request_id: str,
+        _title: str,
+        _reason: str,
+        _risk: str,
+        _target: str,
+        resolver: Callable[[bool, str], None],
+    ) -> None:
+        resolver(True, "test approval")
+
+    execution.CONTROLLER.set_approval_prompt(approve_for_test)
     executor = ToolExecutor()
     # Tool count must match ToolExecutor.__init__ exactly — if a new generic
     # primitive is added, bump this and document it. Mismatch usually means a
     # tool was registered without a corresponding TOOL_DEFINITIONS schema (or
     # vice versa), which silently breaks function calling.
-    expected_tool_count = 32
+    expected_tool_count = 39
     assert len(executor.tools) == expected_tool_count, (
         f"Expected {expected_tool_count} tools, found {len(executor.tools)}: "
         f"{sorted(executor.tools)}"
@@ -246,6 +261,7 @@ def test_tool_executor_dispatch() -> None:
         f"Unknown tool should return error: {result}"
     )
     print("✅ Unknown tool error handling works")
+    execution.CONTROLLER.set_approval_prompt(None)
 
 
 def test_system_prompt() -> None:
@@ -295,7 +311,7 @@ def test_file_structure() -> None:
 
 
 def main() -> int:
-    runner = TestRunner()
+    runner = HarnessRunner()
     runner.run("1. Syntax / import structure tests", test_syntax_compile)
     runner.run("2. Tool layer tests", test_tool_layer)
     runner.run("3. WebSocket connection test", test_websocket)

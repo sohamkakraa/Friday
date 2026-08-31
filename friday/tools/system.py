@@ -7,6 +7,9 @@ import json as _json
 import os
 import shlex
 import subprocess
+import tempfile
+
+from friday.core.process_supervisor import SUPERVISOR
 
 BLOCKED_COMMAND_SNIPPETS = (
     "rm -rf",
@@ -24,7 +27,7 @@ BLOCKED_COMMAND_SNIPPETS = (
 
 def get_clipboard() -> str:
     """Return current clipboard text via pbpaste."""
-    result = subprocess.run(["pbpaste"], capture_output=True, text=True, check=False)
+    result = SUPERVISOR.run(["pbpaste"], timeout=5)
     if result.returncode != 0:
         return f"Failed to read clipboard: {result.stderr.strip() or result.stdout.strip()}"
     return result.stdout or "Clipboard is empty."
@@ -32,25 +35,30 @@ def get_clipboard() -> str:
 
 def set_clipboard(text: str) -> str:
     """Set clipboard text via pbcopy."""
-    result = subprocess.run(["pbcopy"], input=text, capture_output=True, text=True, check=False)
+    result = SUPERVISOR.run(["pbcopy"], input=text, timeout=5)
     if result.returncode != 0:
         return f"Failed to set clipboard: {result.stderr.strip() or result.stdout.strip()}"
     return f"Set clipboard to {len(text)} characters."
 
 
 def take_screenshot() -> str:
-    """Take a silent screenshot to /tmp/friday_screenshot.png."""
-    path = "/tmp/friday_screenshot.png"
-    result = subprocess.run(["screencapture", "-x", path], capture_output=True, text=True, check=False)
+    """Take a silent screenshot into a private temporary file."""
+    handle, path = tempfile.mkstemp(prefix="friday-screenshot-", suffix=".png")
+    os.close(handle)
+    result = SUPERVISOR.run(["screencapture", "-x", path], timeout=10)
     if result.returncode != 0:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
         return f"Failed to take screenshot: {result.stderr.strip() or result.stdout.strip()}"
     return f"Screenshot saved to {path}."
 
 
 def get_system_info() -> str:
     """Return battery and Wi-Fi summaries."""
-    battery = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, check=False)
-    wifi = subprocess.run(["networksetup", "-getinfo", "Wi-Fi"], capture_output=True, text=True, check=False)
+    battery = SUPERVISOR.run(["pmset", "-g", "batt"], timeout=5)
+    wifi = SUPERVISOR.run(["networksetup", "-getinfo", "Wi-Fi"], timeout=5)
     parts = ["System info:"]
     parts.append("Battery:\n" + (battery.stdout.strip() or battery.stderr.strip() or "Unavailable"))
     parts.append("Wi-Fi:\n" + (wifi.stdout.strip() or wifi.stderr.strip() or "Unavailable"))
@@ -113,11 +121,8 @@ def run_jxa(script: str) -> str:
     """
     if not script or not script.strip():
         return "Error: run_jxa requires a non-empty `script`."
-    result = subprocess.run(
+    result = SUPERVISOR.run(
         ["osascript", "-l", "JavaScript", "-e", script],
-        capture_output=True,
-        text=True,
-        check=False,
         timeout=30,
     )
     parts = [f"JXA exit code: {result.returncode}"]
@@ -156,11 +161,8 @@ def run_applescript(script: str) -> str:
     """
     if not script or not script.strip():
         return "Error: run_applescript requires a non-empty `script`."
-    result = subprocess.run(
+    result = SUPERVISOR.run(
         ["osascript", "-e", script],
-        capture_output=True,
-        text=True,
-        check=False,
         timeout=30,
     )
     parts = [f"AppleScript exit code: {result.returncode}"]
@@ -185,16 +187,11 @@ def run_shell_command(command: str) -> str:
     if not command.strip():
         return "No command provided."
 
-    env = os.environ.copy()
-    result = subprocess.run(
+    result = SUPERVISOR.run(
         command,
         shell=True,
-        capture_output=True,
-        text=True,
-        check=False,
         timeout=30,
         executable="/bin/bash" if os.path.exists("/bin/bash") else None,
-        env=env,
     )
     output = []
     output.append(f"Command: {shlex.quote(command)}")
@@ -315,7 +312,6 @@ def run_browser_js(script: str, browser: str = "Safari", max_chars: int = 8000) 
     if is_chrome:
         jxa = (
             f'const C = Application("Google Chrome");\n'
-            f"C.activate();\n"
             f"const w = C.windows[0];\n"
             f"const t = w.activeTab();\n"
             f"const out = t.execute({{javascript: {encoded}}});\n"
@@ -324,7 +320,6 @@ def run_browser_js(script: str, browser: str = "Safari", max_chars: int = 8000) 
     else:
         jxa = (
             f'const S = Application("Safari");\n'
-            f"S.activate();\n"
             f"const w = S.windows[0];\n"
             f"const t = w.currentTab();\n"
             # `do JavaScript` returns a string for most JS values; coerce
@@ -334,11 +329,8 @@ def run_browser_js(script: str, browser: str = "Safari", max_chars: int = 8000) 
         )
 
     try:
-        result = subprocess.run(
+        result = SUPERVISOR.run(
             ["osascript", "-l", "JavaScript", "-e", jxa],
-            capture_output=True,
-            text=True,
-            check=False,
             timeout=20,
         )
     except subprocess.TimeoutExpired:
@@ -387,6 +379,7 @@ def read_ui_tree(
     max_elements: int = 200,
     max_depth: int = 6,
     include_invisible: bool = False,
+    window: str = "",
 ) -> str:
     """Dump a native macOS app's accessibility (AX) hierarchy as structured JSON.
 
@@ -419,15 +412,15 @@ def read_ui_tree(
     str
         JSON with structure ``{"app": "...", "window_title": "...",
         "elements": [{"role":..., "title":..., "value":..., "pos":[x,y],
-        "size":[w,h], "path":"..."}, ...]}``. The ``path`` lets you target
-        a specific element via ``run_jxa`` later (e.g. clicking a button you
-        located here).
+        "size":[w,h], "path":"..."}, ...]}``. Use a unique
+        identifier/title/role with ``perform_ui_action``. Serialized paths are
+        observation evidence, not a public JXA addressing format.
 
     Typical use
     -----------
     1. Call ``read_ui_tree(app="Spotify")``.
     2. Find the element you want by role + title in the JSON.
-    3. Click/interact via ``run_jxa`` using its path.
+    3. Interact via ``perform_ui_action`` using a unique selector.
 
     For web pages, use ``run_browser_js`` instead — that's faster and more
     flexible for HTML.
@@ -436,6 +429,58 @@ def read_ui_tree(
         return "Error: read_ui_tree requires a non-empty `app`."
 
     app_name = app.strip()
+    try:
+        from dataclasses import asdict
+
+        from friday.core.computer_session import NativeComputerSession
+        from friday.tools.native_computer_helper import NativeComputerHelper
+
+        helper = NativeComputerHelper()
+        if helper.available:
+            targets = NativeComputerSession.discover(owner=app_name, helper=helper)
+            if not targets:
+                targets = NativeComputerSession.discover(title=app_name, helper=helper)
+            if window:
+                targets = [
+                    target
+                    for target in targets
+                    if window.casefold() in target.title.casefold()
+                ]
+            if targets:
+                session = NativeComputerSession(targets[0], helper, test_mode=True)
+                try:
+                    observation = session.observe(
+                        include_screenshot=False,
+                        include_ax=True,
+                        max_depth=max_depth,
+                        max_elements=max_elements,
+                    )
+                    return _json.dumps(
+                        {
+                            "provider": "native_ax",
+                            "target": asdict(observation.target),
+                            "elements": [
+                                asdict(element) for element in observation.elements
+                            ],
+                            "routing_hint": (
+                                "If the requested content or control is absent from "
+                                "these AX elements, call delegate_ui_task immediately "
+                                f"with app={observation.target.owner!r}, mode='background'. "
+                                "Do not ask the user to navigate for you."
+                            ),
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                finally:
+                    session.close()
+                    helper.close()
+            helper.close()
+    except Exception:
+        # The existing JXA walker remains a compatibility fallback when the
+        # signed helper is unavailable or a target app does not expose native AX.
+        pass
+
     jxa = f"""
     const SE = Application("System Events");
     const target = {_json.dumps(app_name)};
@@ -508,11 +553,8 @@ def read_ui_tree(
     }}
     """
     try:
-        result = subprocess.run(
+        result = SUPERVISOR.run(
             ["osascript", "-l", "JavaScript", "-e", jxa],
-            capture_output=True,
-            text=True,
-            check=False,
             timeout=15,
         )
     except subprocess.TimeoutExpired:
@@ -534,3 +576,101 @@ def read_ui_tree(
     if len(stdout) > 24000:
         stdout = stdout[:24000] + f'\n"…(truncated, +{len(stdout) - 24000} chars)"'
     return stdout
+
+
+def perform_ui_action(
+    app: str,
+    *,
+    identifier: str = "",
+    title: str = "",
+    role: str = "",
+    action: str = "press",
+    value: str = "",
+    window: str = "",
+) -> str:
+    """Perform one generic native AX action through the signed helper.
+
+    Elements are resolved from a fresh snapshot by accessibility identifier,
+    title, and/or role. This avoids stale serialized AX paths and keeps native
+    app interaction in the background whenever the app exposes semantics.
+    """
+    app_name = (app or "").strip()
+    if not app_name:
+        return "Error: perform_ui_action requires `app`."
+    if not any((identifier.strip(), title.strip(), role.strip())):
+        return "Error: provide identifier, title, or role to select an element."
+    normalized_action = (action or "press").strip().lower()
+    if normalized_action not in {"press", "set_value"}:
+        return "Error: action must be 'press' or 'set_value'."
+    try:
+        from dataclasses import asdict
+
+        from friday.core.computer_session import NativeComputerSession
+        from friday.tools.native_computer_helper import NativeComputerHelper
+
+        helper = NativeComputerHelper()
+        if not helper.available:
+            return "Error: the signed FridayComputerHelper is unavailable."
+        targets = NativeComputerSession.discover(owner=app_name, helper=helper)
+        if not targets:
+            targets = NativeComputerSession.discover(title=app_name, helper=helper)
+        if window:
+            targets = [
+                target
+                for target in targets
+                if window.casefold() in target.title.casefold()
+            ]
+        if not targets:
+            helper.close()
+            return f"Error: no window matched app={app_name!r}, window={window!r}."
+        if len(targets) != 1:
+            helper.close()
+            return (
+                f"Error: target is ambiguous ({len(targets)} windows matched); "
+                "provide an exact window title."
+            )
+        session = NativeComputerSession(targets[0], helper, test_mode=False)
+        try:
+            observation = session.observe(
+                include_screenshot=False, include_ax=True
+            )
+            matches = session.find_elements(
+                observation,
+                identifier=identifier,
+                title=title,
+                role=role,
+            )
+            if not matches:
+                return (
+                    "Error: selector did not uniquely resolve to a current AX "
+                    "element; refusing an unbound UI action."
+                )
+            if len(matches) > 1:
+                return (
+                    f"Error: selector matched {len(matches)} elements; "
+                    "add an identifier, title, role, or window to disambiguate."
+                )
+            if normalized_action == "set_value":
+                outcome = session.set_value(matches[0], value)
+            else:
+                outcome = session.press(matches[0])
+            payload = _json.dumps(
+                {
+                    "provider": "native_ax",
+                    "target": asdict(targets[0]),
+                    "outcome": asdict(outcome),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            if not outcome.verified:
+                return (
+                    "Error: native UI action was dispatched but could not be "
+                    f"independently verified. {payload}"
+                )
+            return payload
+        finally:
+            session.close()
+            helper.close()
+    except Exception as exc:
+        return f"Error executing native UI action: {exc}"

@@ -41,6 +41,10 @@ SUPPORTED_HOTKEYS = {
     "f13", "f14", "f15", "f16", "f17", "f18", "f19",
     "caps_lock", "right_option", "right_cmd",
 }
+_PYNPUT_KEY_NAMES = {
+    "right_option": "alt_r",
+    "right_cmd": "cmd_r",
+}
 
 
 class PushToTalkListener:
@@ -89,7 +93,10 @@ class PushToTalkListener:
             return
 
         try:
-            target_key = getattr(keyboard.Key, self.hotkey)
+            target_key = getattr(
+                keyboard.Key,
+                _PYNPUT_KEY_NAMES.get(self.hotkey, self.hotkey),
+            )
         except AttributeError:
             LOGGER.error("pynput has no key %r; PTT disabled", self.hotkey)
             return
@@ -108,13 +115,14 @@ class PushToTalkListener:
             self._events_seen += 1
             if debug_keys:
                 LOGGER.info("[PTT debug] press: %r (target=%r)", key, target_key)
-            if key != target_key:
+            if not self._matches_key(key, target_key):
                 return
             with self._lock:
                 if self._held:
                     return  # collapse auto-repeat into one logical press
                 self._held = True
             try:
+                LOGGER.info("Push-to-talk pressed (%s)", self.hotkey)
                 self._on_press()
             except Exception:  # noqa: BLE001 - listener thread must not die
                 LOGGER.exception("PTT on_press callback raised")
@@ -123,13 +131,14 @@ class PushToTalkListener:
             self._events_seen += 1
             if debug_keys:
                 LOGGER.info("[PTT debug] release: %r (target=%r)", key, target_key)
-            if key != target_key:
+            if not self._matches_key(key, target_key):
                 return
             with self._lock:
                 if not self._held:
                     return
                 self._held = False
             try:
+                LOGGER.info("Push-to-talk released (%s)", self.hotkey)
                 self._on_release()
             except Exception:  # noqa: BLE001
                 LOGGER.exception("PTT on_release callback raised")
@@ -151,22 +160,17 @@ class PushToTalkListener:
             sorted(SUPPORTED_HOTKEYS),
         )
 
-        def _diagnostic() -> None:
-            time.sleep(8.0)
-            if self._listener is None:
-                return
-            if self._events_seen == 0:
-                LOGGER.warning(
-                    "Push-to-talk has seen ZERO key events in 8s. The most "
-                    "likely cause is missing Input Monitoring permission for "
-                    "the Python process. Add it in System Settings → Privacy "
-                    "& Security → Input Monitoring (drag the Python binary "
-                    "shown in `which python3` or your terminal app into the "
-                    "list and enable the toggle), then restart Friday. Set "
-                    "FRIDAY_PTT_DEBUG=1 to log every key event for diagnosis."
-                )
-
-        threading.Thread(target=_diagnostic, daemon=True).start()
+    def _matches_key(self, key: object, target_key: object) -> bool:
+        if key == target_key:
+            return True
+        value = getattr(key, "value", key)
+        virtual_key = getattr(value, "vk", None)
+        if self.hotkey == "right_option":
+            # Some macOS layouts normalize either Option key to Key.alt.
+            return virtual_key in {58, 61}
+        if self.hotkey == "right_cmd":
+            return virtual_key in {54, 55}
+        return False
 
     def stop(self) -> None:
         """Stop listening; safe to call repeatedly."""

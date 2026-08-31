@@ -14,6 +14,7 @@ repaint without polling.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 import uuid
@@ -33,6 +34,8 @@ class ToolEntry:
     name: str
     args_preview: str
     started_at: float  # epoch seconds
+    run_id: str = ""
+    step_id: str = ""
     finished_at: Optional[float] = None
     status: str = "running"  # running / ok / blocked / error
     result_preview: str = ""
@@ -62,7 +65,11 @@ def _classify_result(result: str) -> str:
     if not result:
         return "ok"
     head = result[:400]
-    if head.startswith("Error"):
+    lowered = head.lower().lstrip()
+    nonzero_exit = re.search(r"\bexit code:\s*(-?\d+)", lowered)
+    if lowered.startswith(("error", "failed", "rejected", "cancelled")) or (
+        nonzero_exit is not None and int(nonzero_exit.group(1)) != 0
+    ):
         for marker in _BLOCK_KEYS:
             if marker in head:
                 return "blocked"
@@ -85,6 +92,11 @@ class ToolHistoryLog:
         with self._lock:
             self._subscribers.append(callback)
 
+    def unsubscribe(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            if callback in self._subscribers:
+                self._subscribers.remove(callback)
+
     def start(
         self,
         *,
@@ -92,8 +104,31 @@ class ToolHistoryLog:
         response_id: str,
         name: str,
         args_preview: str,
+        run_id: str = "",
+        step_id: str = "",
     ) -> str:
         """Record a tool that has just begun running. Returns the entry_id."""
+        if not run_id or not step_id:
+            try:
+                from friday.core import execution
+
+                active = execution.STORE.active_run()
+                if active is not None:
+                    run_id = run_id or active.run_id
+                    step_id = step_id or active.current_step_id
+                    if not step_id:
+                        pending = next(
+                            (
+                                step
+                                for step in active.steps
+                                if step.status
+                                not in execution.TERMINAL_STEP_STATUSES
+                            ),
+                            None,
+                        )
+                        step_id = pending.step_id if pending else ""
+            except Exception:
+                pass
         entry = ToolEntry(
             entry_id=uuid.uuid4().hex,
             call_id=call_id or "",
@@ -101,6 +136,8 @@ class ToolHistoryLog:
             name=name or "?",
             args_preview=args_preview or "",
             started_at=time.time(),
+            run_id=run_id,
+            step_id=step_id,
         )
         with self._lock:
             self._entries.append(entry)
@@ -112,16 +149,19 @@ class ToolHistoryLog:
         return entry.entry_id
 
     def finish(self, entry_id: str, *, result: str) -> None:
-        """Mark an entry done and stash a short preview + status classification."""
+        """Mark an entry done without retaining provider/tool content."""
+        raw_result = result or ""
+        status = _classify_result(raw_result)
         with self._lock:
             entry = next((e for e in self._entries if e.entry_id == entry_id), None)
             if entry is None:
                 return
             entry.finished_at = time.time()
-            entry.status = _classify_result(result)
-            preview = (result or "").strip().replace("\n", " ⏎ ")
-            entry.result_preview = preview[:160] + ("…" if len(preview) > 160 else "")
-            entry.full_result = (result or "")[:2000]
+            entry.status = status
+            entry.result_preview = (
+                f"{status} · {len(raw_result)} characters returned"
+            )
+            entry.full_result = ""
         self._notify()
 
     def snapshot(self) -> list[ToolEntry]:

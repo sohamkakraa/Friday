@@ -5,6 +5,12 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.build/
+build/
+dist/
+*.spec
+native/**/dist/
+node_modules/
 
 # Virtualenvs
 .venv/
@@ -22,6 +28,8 @@ env/
 *.log
 friday.log
 tests/test_results.txt
+tests/computer_use_results.json
+artifacts/
 
 # Secrets
 .env

@@ -177,8 +177,6 @@ def to_prompt_block(ctx: dict[str, Any] | None = None) -> str:
         lines.append(f"- User location (best-effort, {ctx['location_source']}): {ctx['location']}")
     else:
         lines.append("- User location: unknown — ask the user if location matters for the task.")
-    if ctx.get("user"):
-        lines.append(f"- macOS user: {ctx['user']}@{ctx.get('hostname') or 'mac'}")
     lines.append(f"- Machine: {ctx['machine']}")
     lines.append(f"- System language: {ctx['language']}")
     lines.append(

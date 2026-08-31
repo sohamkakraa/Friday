@@ -3,19 +3,12 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import re
-from urllib.parse import quote_plus, urlparse
+import socket
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import requests
-from requests.exceptions import SSLError
-
-try:  # Silence urllib3 InsecureRequestWarning emitted when we fall back to verify=False.
-    from urllib3 import disable_warnings
-    from urllib3.exceptions import InsecureRequestWarning
-
-    disable_warnings(InsecureRequestWarning)
-except Exception:  # noqa: BLE001 - non-fatal if urllib3 internals shift
-    pass
 
 
 def _maybe_mirror_to_browser(url: str, *, label: str = "") -> None:
@@ -73,22 +66,6 @@ def search_web(query: str, num_results: int = 5) -> str:
         )
         response.raise_for_status()
         data = response.json()
-    except SSLError:
-        # Some managed sandboxes intercept HTTPS with a local proxy CA that is
-        # trusted by system tools but not by certifi inside fresh virtualenvs.
-        # Retry once for this non-sensitive public endpoint so the tool remains
-        # useful in CI; no credentials are sent to DuckDuckGo.
-        try:
-            response = requests.get(
-                "https://api.duckduckgo.com/",
-                params={"q": query, "format": "json", "no_html": 1, "skip_disambig": 1},
-                timeout=10,
-                verify=False,
-            )
-            response.raise_for_status()
-            data = response.json()
-        except Exception as exc:  # noqa: BLE001 - tools should return errors as strings
-            return f"Web search failed: {exc}"
     except Exception as exc:  # noqa: BLE001 - tools should return errors as strings
         return f"Web search failed: {exc}"
 
@@ -154,17 +131,6 @@ def _duckduckgo_html_search(query: str, num_results: int) -> list[tuple[str, str
             headers=headers,
             timeout=12,
         )
-    except SSLError:
-        try:
-            resp = requests.post(
-                "https://html.duckduckgo.com/html/",
-                data={"q": query},
-                headers=headers,
-                timeout=12,
-                verify=False,
-            )
-        except Exception:  # noqa: BLE001
-            return []
     except Exception:  # noqa: BLE001
         return []
     if not resp.ok:
@@ -244,6 +210,9 @@ def fetch_url(url: str, max_chars: int = 6000) -> str:
     parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"}:
         return f"Error: only http/https URLs are supported (got {parsed.scheme or 'no scheme'})."
+    safety_error = _url_safety_error(url)
+    if safety_error:
+        return f"Error: URL is not allowed: {safety_error}."
     try:
         cap = max(500, min(int(max_chars or 6000), 20000))
     except (TypeError, ValueError):
@@ -257,13 +226,31 @@ def fetch_url(url: str, max_chars: int = 6000) -> str:
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
+    current_url = url
     try:
-        resp = requests.get(url, headers=headers, timeout=15)
-    except SSLError:
-        try:
-            resp = requests.get(url, headers=headers, timeout=15, verify=False)
-        except Exception as exc:  # noqa: BLE001
-            return f"Error fetching {url}: {exc}"
+        for _redirect in range(6):
+            resp = requests.get(
+                current_url,
+                headers=headers,
+                timeout=15,
+                allow_redirects=False,
+            )
+            if resp.is_redirect or resp.is_permanent_redirect:
+                location = resp.headers.get("Location", "")
+                if not location:
+                    return "Error: redirect response omitted a Location header."
+                next_url = urljoin(current_url, location)
+                safety_error = _url_safety_error(next_url)
+                if safety_error:
+                    return (
+                        "Error: redirect target is not allowed: "
+                        f"{safety_error}."
+                    )
+                current_url = next_url
+                continue
+            break
+        else:
+            return "Error: URL exceeded the maximum redirect count."
     except Exception as exc:  # noqa: BLE001 - return errors as strings
         return f"Error fetching {url}: {exc}"
 
@@ -310,6 +297,42 @@ def fetch_url(url: str, max_chars: int = 6000) -> str:
         else ""
     )
     return f"Fetched {url} ({len(text)} chars, type={ctype or 'unknown'}):\n\n{snippet}{suffix}"
+
+
+def _url_safety_error(url: str) -> str:
+    """Reject credentials and addresses that could reach local/internal services."""
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"}:
+            return "only http and https are supported"
+        if parsed.username or parsed.password:
+            return "embedded URL credentials are forbidden"
+        hostname = (parsed.hostname or "").strip().rstrip(".")
+        if not hostname:
+            return "hostname is missing"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        addresses = {
+            item[4][0]
+            for item in socket.getaddrinfo(
+                hostname, port, type=socket.SOCK_STREAM
+            )
+        }
+        if not addresses:
+            return "hostname did not resolve"
+        for raw in addresses:
+            address = ipaddress.ip_address(raw.split("%", 1)[0])
+            if (
+                address.is_private
+                or address.is_loopback
+                or address.is_link_local
+                or address.is_multicast
+                or address.is_reserved
+                or address.is_unspecified
+            ):
+                return f"hostname resolves to non-public address {address}"
+    except (OSError, ValueError) as exc:
+        return f"URL validation failed: {exc}"
+    return ""
 
 
 _BLOCK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [

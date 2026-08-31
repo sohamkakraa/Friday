@@ -1,0 +1,15 @@
+{
+  "name": "friday-electron-fixture",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Deterministic Electron fixture for Friday native automation tests",
+  "main": "main.js",
+  "scripts": {
+    "build": "electron-packager . FridayElectronFixture --platform=darwin --arch=arm64 --overwrite --out=dist --app-bundle-id=ai.prosus.friday.electron-fixture --app-version=0.1.0 --ignore='^/dist$'",
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.0.4",
+    "electron": "^43.2.0"
+  }
+}

@@ -6,9 +6,29 @@ import datetime as _dt
 import glob
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
+from friday.core import execution
+from friday.core.process_supervisor import SUPERVISOR
+
 MAX_FILE_CHARS = 8000
+MAX_WRITE_CHARS = 1_000_000
+_SECRET_FILENAMES = {
+    ".env",
+    ".netrc",
+    "credentials",
+    "cookies",
+    "login data",
+}
+_PROTECTED_COMPONENTS = {
+    ".aws",
+    ".gnupg",
+    ".ssh",
+    "keychains",
+    "launchagents",
+    "launchdaemons",
+}
 
 
 def get_current_datetime() -> str:
@@ -24,6 +44,15 @@ def get_current_datetime() -> str:
 
 def _expand(path: str) -> str:
     return os.path.abspath(os.path.expanduser(path))
+
+
+def _protected_path(path: str) -> bool:
+    candidate = Path(path).expanduser().resolve(strict=False)
+    lowered_parts = {part.casefold() for part in candidate.parts}
+    return bool(
+        candidate.name.casefold() in _SECRET_FILENAMES
+        or lowered_parts.intersection(_PROTECTED_COMPONENTS)
+    )
 
 
 def list_files(path: str = "~", pattern: str = "*") -> str:
@@ -46,6 +75,8 @@ def list_files(path: str = "~", pattern: str = "*") -> str:
 def read_file(path: str) -> str:
     """Read a text file, truncating long content."""
     expanded = _expand(path)
+    if _protected_path(expanded):
+        return "Error: reading credential or security-sensitive paths is forbidden."
     with open(expanded, "r", encoding="utf-8", errors="replace") as handle:
         content = handle.read()
     if len(content) > MAX_FILE_CHARS:
@@ -57,13 +88,39 @@ def read_file(path: str) -> str:
 
 
 def write_file(path: str, content: str) -> str:
-    """Write text content to a file."""
+    """Atomically write bounded text content to a file."""
     expanded = _expand(path)
+    if _protected_path(expanded):
+        return "Error: writing credential, startup, or security-sensitive paths is forbidden."
+    if execution.CONTROLLER.is_stopped():
+        return "Error: file write cancelled before start."
+    if len(content) > MAX_WRITE_CHARS:
+        return (
+            f"Error: write exceeds the {MAX_WRITE_CHARS}-character safety cap."
+        )
     parent = os.path.dirname(expanded)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(expanded, "w", encoding="utf-8") as handle:
-        handle.write(content)
+    handle, temporary = tempfile.mkstemp(
+        prefix=".friday-write-",
+        dir=parent or os.getcwd(),
+        text=True,
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as output:
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        if execution.CONTROLLER.is_stopped():
+            return "Error: file write cancelled before commit."
+        os.replace(temporary, expanded)
+        temporary = ""
+    finally:
+        if temporary:
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
     return f"Wrote {len(content)} characters to {expanded}."
 
 
@@ -71,7 +128,7 @@ def open_file(path: str, app: str | None = None) -> str:
     """Open a file with the default app or a specified macOS app."""
     expanded = _expand(path)
     cmd = ["open", "-a", app, expanded] if app else ["open", expanded]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    result = SUPERVISOR.run(cmd, timeout=15)
     if result.returncode != 0:
         return f"Failed to open {expanded}: {result.stderr.strip() or result.stdout.strip()}"
     if app:
@@ -84,11 +141,9 @@ def find_files(query: str, scope: str = "~") -> str:
     expanded_scope = _expand(scope)
 
     try:
-        result = subprocess.run(
+        result = SUPERVISOR.run(
             ["mdfind", "-onlyin", expanded_scope, query],
-            capture_output=True,
-            text=True,
-            check=False,
+            timeout=20,
         )
     except FileNotFoundError:
         matches: list[str] = []

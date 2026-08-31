@@ -43,7 +43,21 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from typing import Any
+
+from friday.core.computer_types import ComputerAction, PermissionState
+from friday.core.computer_session import (
+    NativeComputerSession,
+    SessionObservation,
+)
+from friday.tools.macos_displays import main_display
+from friday.tools.macos_permissions import (
+    format_permission_help,
+    permission_snapshot,
+    secure_input_enabled,
+)
+from friday.tools.native_computer_helper import NativeComputerHelper
 
 LOGGER = logging.getLogger(__name__)
 
@@ -79,6 +93,7 @@ def cancel_all() -> None:
 # pushes the running cost into the overlay's cost pill. Kept as a generic
 # module-level setter so this tool has no hard dependency on the tracker.
 _COST_CALLBACK: "Any | None" = None
+_PROGRESS_CALLBACK: "Any | None" = None
 
 
 def set_cost_callback(cb: "Any | None") -> None:
@@ -90,6 +105,22 @@ def set_cost_callback(cb: "Any | None") -> None:
     """
     global _COST_CALLBACK
     _COST_CALLBACK = cb
+
+
+def set_progress_callback(cb: "Any | None") -> None:
+    """Register ``cb(event_dict)`` for action-level execution telemetry."""
+    global _PROGRESS_CALLBACK
+    _PROGRESS_CALLBACK = cb
+
+
+def _emit_progress(event_type: str, **payload: Any) -> None:
+    callback = _PROGRESS_CALLBACK
+    if callback is None:
+        return
+    try:
+        callback({"type": event_type, "timestamp": time.time(), **payload})
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.debug("computer-use progress callback raised: %s", exc)
 
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 DEFAULT_MODEL = "gpt-5.5"
@@ -110,6 +141,9 @@ RESPONSES_TIMEOUT_S = 60
 
 def _logical_screen_size() -> tuple[int, int]:
     """Return the main display's logical (points) size as ``(width, height)``."""
+    display = main_display()
+    if display is not None:
+        return int(display.width_points), int(display.height_points)
     script = (
         'tell application "Finder" to get bounds of window of desktop'
     )
@@ -130,7 +164,7 @@ def _logical_screen_size() -> tuple[int, int]:
 def _capture_screenshot(path: str) -> tuple[int, int]:
     """Capture the main display to ``path`` (PNG). Returns native pixel dims."""
     subprocess.run(
-        ["screencapture", "-x", "-t", "png", path],
+        ["screencapture", "-x", "-D", "1", "-t", "png", path],
         capture_output=True,
         check=False,
         timeout=10,
@@ -224,27 +258,42 @@ def _jxa_mouse(snippet: str) -> tuple[int, str, str]:
     return _run_osascript(_JXA_MOUSE_PROLOGUE + "\n" + snippet, language="JavaScript")
 
 
+def _ensure_action_ok(result: tuple[int, str, str], action: str) -> None:
+    return_code, _stdout, stderr = result
+    if return_code != 0:
+        raise RuntimeError(f"{action} failed: {stderr or f'exit {return_code}'}")
+
+
 def _do_click(x: int, y: int, button: str = "left") -> None:
     btn = (button or "left").lower()
     fn_down = {"left": "leftDown", "right": "rightDown", "middle": "middleDown"}.get(btn, "leftDown")
     fn_up = {"left": "leftUp", "right": "rightUp", "middle": "middleUp"}.get(btn, "leftUp")
-    _jxa_mouse(f"moveTo({x},{y}); delay(0.02); {fn_down}({x},{y}); delay(0.02); {fn_up}({x},{y}); '{btn} click'")
+    _ensure_action_ok(
+        _jxa_mouse(f"moveTo({x},{y}); delay(0.02); {fn_down}({x},{y}); delay(0.02); {fn_up}({x},{y}); '{btn} click'"),
+        "click",
+    )
 
 
 def _do_double_click(x: int, y: int) -> None:
-    _jxa_mouse(
-        f"moveTo({x},{y}); delay(0.02); leftDown({x},{y}); leftUp({x},{y});"
-        f" delay(0.05); leftDown({x},{y}); leftUp({x},{y}); 'double'"
+    _ensure_action_ok(
+        _jxa_mouse(
+            f"moveTo({x},{y}); delay(0.02); leftDown({x},{y}); leftUp({x},{y});"
+            f" delay(0.05); leftDown({x},{y}); leftUp({x},{y}); 'double'"
+        ),
+        "double click",
     )
 
 
 def _do_move(x: int, y: int) -> None:
-    _jxa_mouse(f"moveTo({x},{y}); 'moved'")
+    _ensure_action_ok(_jxa_mouse(f"moveTo({x},{y}); 'moved'"), "move")
 
 
 def _do_scroll(x: int, y: int, dx: int, dy: int) -> None:
-    _jxa_mouse(
-        f"moveTo({x},{y}); delay(0.02); postScroll({int(dx)},{int(dy)}); 'scrolled'"
+    _ensure_action_ok(
+        _jxa_mouse(
+            f"moveTo({x},{y}); delay(0.02); postScroll({int(dx)},{int(dy)}); 'scrolled'"
+        ),
+        "scroll",
     )
 
 
@@ -262,13 +311,13 @@ def _do_drag(path: list[dict[str, int]]) -> None:
         )
     last = path[-1]
     parts.append(f"delay(0.02); leftUp({last['x']},{last['y']}); 'dragged';")
-    _jxa_mouse("\n".join(parts))
+    _ensure_action_ok(_jxa_mouse("\n".join(parts)), "drag")
 
 
 # Keyboard. Special-key name → AppleScript ``key code``. Anything not in this
 # map is typed as literal text via ``keystroke``.
 _KEY_CODES = {
-    "return": 36, "enter": 36, "tab": 9, "space": 49, "delete": 51,
+    "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51,
     "escape": 53, "esc": 53, "arrowleft": 123, "left": 123, "arrowright": 124,
     "right": 124, "arrowdown": 125, "down": 125, "arrowup": 126, "up": 126,
     "home": 115, "end": 119, "pageup": 116, "pagedown": 121, "backspace": 51,
@@ -291,7 +340,7 @@ def _do_type(text: str) -> None:
         f'    keystroke "{safe}"\n'
         "end tell"
     )
-    _run_osascript(script)
+    _ensure_action_ok(_run_osascript(script), "type")
 
 
 def _do_key(keys: list[str] | str) -> None:
@@ -325,7 +374,7 @@ def _do_key(keys: list[str] | str) -> None:
             f'    keystroke "{safe}"{using}\n'
             "end tell"
         )
-    _run_osascript(script)
+    _ensure_action_ok(_run_osascript(script), "key")
 
 
 def _do_wait(seconds: float) -> None:
@@ -340,15 +389,32 @@ def _do_wait(seconds: float) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _execute_action(action: dict[str, Any], scale_x: float, scale_y: float) -> str:
+def _execute_action(
+    action: dict[str, Any],
+    scale_x: float,
+    scale_y: float,
+    *,
+    origin_x: float = 0.0,
+    origin_y: float = 0.0,
+    logical_width: int = 0,
+    logical_height: int = 0,
+) -> str:
     """Run one model-returned action. Returns a short debug string for logs."""
-    a_type = (action.get("type") or "").lower()
+    typed_action = ComputerAction.from_raw(action)
+    action = typed_action.to_raw()
+    a_type = typed_action.action_type
 
     def sx(v: Any) -> int:
-        return int(round(float(v) * scale_x))
+        value = int(round(origin_x + float(v) * scale_x))
+        if logical_width:
+            value = max(int(origin_x), min(value, int(origin_x) + logical_width - 1))
+        return value
 
     def sy(v: Any) -> int:
-        return int(round(float(v) * scale_y))
+        value = int(round(origin_y + float(v) * scale_y))
+        if logical_height:
+            value = max(int(origin_y), min(value, int(origin_y) + logical_height - 1))
+        return value
 
     if a_type == "screenshot":
         return "screenshot"
@@ -377,10 +443,20 @@ def _execute_action(action: dict[str, Any], scale_x: float, scale_y: float) -> s
         _do_drag(scaled)
         return f"drag(len={len(scaled)})"
     if a_type == "type":
+        if secure_input_enabled() is not False:
+            raise RuntimeError(
+                "Secure Input state is enabled or unavailable; "
+                "synthetic text requires user takeover."
+            )
         text = action.get("text") or ""
         _do_type(text)
         return f"type({len(text)} chars)"
     if a_type in ("key", "keypress"):
+        if secure_input_enabled() is not False:
+            raise RuntimeError(
+                "Secure Input state is enabled or unavailable; "
+                "synthetic keys require user takeover."
+            )
         keys = action.get("keys") or action.get("key") or []
         _do_key(keys)
         return f"key({keys})"
@@ -449,8 +525,10 @@ def _call_responses(payload: dict[str, Any]) -> dict[str, Any]:
             body = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", errors="replace") if e.fp else ""
+        from friday.core.privacy import redact_text
+
         raise RuntimeError(
-            f"Responses API HTTP {e.code}: {body[:600]}"
+            f"Responses API HTTP {e.code}: {redact_text(body, 600)}"
         ) from e
     except urllib.error.URLError as e:
         raise RuntimeError(f"Responses API unreachable: {e.reason}") from e
@@ -539,10 +617,17 @@ def _extract_assistant_text(output: list[dict[str, Any]]) -> str:
     return "\n".join(chunks).strip()
 
 
+def _frontmost_name(report: str) -> str:
+    prefix = "Frontmost app:"
+    value = str(report or "").strip()
+    return value[len(prefix):].strip() if value.startswith(prefix) else ""
+
+
 def delegate_ui_task(
     goal: str,
     app: str | None = None,
     max_steps: int = DEFAULT_MAX_STEPS,
+    mode: str = "auto",
 ) -> str:
     """Drive any macOS UI via the OpenAI Computer Use tool to accomplish ``goal``.
 
@@ -560,14 +645,18 @@ def delegate_ui_task(
     Parameters
     ----------
     goal : str
-        Plain-language description of what to accomplish. The clearer and more
-        bounded, the better. Example: "In the Slack desktop app, find the
-        #general channel and post the message 'standup at 10am'."
+        Plain-language description of what to accomplish. Include a bounded
+        target and observable end state.
     app : str | None
         Optional macOS app to bring to the front before starting.
     max_steps : int
         Hard cap on action-loop turns. Defaults to 20 — at $0.02-0.05/turn this
         bounds a single delegation at well under $1.
+    mode : str
+        ``foreground`` drives a verified target window on the shared desktop.
+        ``background`` is experimental and accepts only operations whose
+        target and result can be independently verified.
+        ``auto`` uses the configured default (foreground unless explicitly changed).
     """
     goal = (goal or "").strip()
     if not goal:
@@ -587,7 +676,7 @@ def delegate_ui_task(
     try:
         # A fresh task should not inherit a stale STOP from a previous run.
         _CANCEL_EVENT.clear()
-        return _delegate_ui_task_locked(goal, app, max_steps)
+        return _delegate_ui_task_locked(goal, app, max_steps, mode)
     finally:
         _RUN_LOCK.release()
 
@@ -596,8 +685,61 @@ def _delegate_ui_task_locked(
     goal: str,
     app: str | None,
     max_steps: int,
+    mode: str,
 ) -> str:
-    """The original action loop, run under `_RUN_LOCK` with cancel checks."""
+    """Run one action loop and deterministically release native resources."""
+    resources: dict[str, Any] = {}
+    try:
+        return _delegate_ui_task_locked_impl(
+            goal, app, max_steps, mode, _resources=resources
+        )
+    finally:
+        for resource_name in (
+            "native_session",
+            "foreground_observer",
+            "foreground_helper",
+        ):
+            resource = resources.get(resource_name)
+            close = getattr(resource, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.warning(
+                        "Failed to close computer resource %s: %s",
+                        resource_name,
+                        exc,
+                    )
+        previous_app = str(resources.get("foreground_previous_app") or "")
+        target_app = str(resources.get("foreground_target_app") or "")
+        if previous_app and target_app:
+            try:
+                from friday.core import execution
+                from friday.tools import apps as _apps
+
+                current_app = _frontmost_name(_apps.get_frontmost_app())
+                if (
+                    not execution.CONTROLLER.is_stopped()
+                    and current_app.casefold() == target_app.casefold()
+                ):
+                    _apps.focus_app(previous_app)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("Foreground focus restoration failed: %s", exc)
+
+
+def _delegate_ui_task_locked_impl(
+    goal: str,
+    app: str | None,
+    max_steps: int,
+    mode: str,
+    *,
+    _resources: dict[str, Any],
+) -> str:
+    """The action loop, run under `_RUN_LOCK` with cancellation checks."""
+    try:
+        per_call_max_steps = max(0, int(max_steps))
+    except (TypeError, ValueError):
+        per_call_max_steps = DEFAULT_MAX_STEPS
     # Settings overrides (live-tunable from the settings dialog).
     try:
         from friday.core import settings as _settings
@@ -606,45 +748,252 @@ def _delegate_ui_task_locked(
         max_screenshot_width = int(
             getattr(s, "computer_use_screenshot_width", DEFAULT_MAX_SCREENSHOT_WIDTH)
         )
-        max_steps = int(getattr(s, "computer_use_max_steps", max_steps) or max_steps)
+        configured_max_steps = max(
+            0,
+            int(getattr(s, "computer_use_max_steps", DEFAULT_MAX_STEPS)),
+        )
+        max_steps = min(per_call_max_steps, configured_max_steps)
+        configured_mode = str(
+            getattr(s, "computer_use_mode", "foreground") or "foreground"
+        )
     except Exception:  # noqa: BLE001
         model = DEFAULT_MODEL
         max_screenshot_width = DEFAULT_MAX_SCREENSHOT_WIDTH
+        max_steps = per_call_max_steps
+        configured_mode = "foreground"
+    requested_mode = (mode or "auto").strip().lower()
+    effective_mode = configured_mode if requested_mode == "auto" else requested_mode
+    if effective_mode == "auto":
+        from friday.core.task_router import visual_lane
+        from friday.core.tool_specs import ExecutionLane
 
-    if not _can_take_screenshots():
-        return (
-            "ERROR: Screen Recording permission missing for the Python process. "
-            "Grant it in System Settings → Privacy & Security → Screen Recording, "
-            "then retry."
+        effective_mode = (
+            "background"
+            if visual_lane(goal, bool(app)) == ExecutionLane.TARGETED_BACKGROUND
+            else "foreground"
         )
-    if not _has_accessibility():
-        return (
-            "ERROR: Accessibility permission missing for the Python process. "
-            "Grant it in System Settings → Privacy & Security → Accessibility, "
-            "then retry."
-        )
+    if effective_mode not in {"foreground", "background"}:
+        return "Error: Computer Use mode must be 'foreground', 'background', or 'auto'."
 
-    if app:
+    native_session: NativeComputerSession | None = None
+    foreground_observer: NativeComputerSession | None = None
+    current_native_observation: SessionObservation | None = None
+    if effective_mode == "background":
+        if not app:
+            return "Error: background Computer Use requires a target app."
+        helper_permissions: dict[str, Any] | None = None
+        permission_reader = getattr(NativeComputerSession, "permissions", None)
+        if callable(permission_reader):
+            try:
+                helper_permissions = permission_reader()
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    "Error: FridayComputerHelper permission preflight failed: "
+                    f"{exc}"
+                )
+            missing_permissions = [
+                label
+                for key, label in (
+                    ("screenRecording", "Screen Recording"),
+                    ("accessibility", "Accessibility"),
+                    ("postEvents", "Post Events"),
+                )
+                if helper_permissions.get(key) is not True
+            ]
+            if missing_permissions:
+                return (
+                    "ERROR: FridayComputerHelper is missing macOS permission: "
+                    + ", ".join(missing_permissions)
+                    + ". Open System Settings → Privacy & Security and grant access "
+                    "to the signed FridayComputerHelper application."
+                )
         try:
-            from friday.tools import apps as _apps
-            _apps.focus_app(app)
-            time.sleep(0.6)
-        except Exception:  # noqa: BLE001
-            pass
+            targets = NativeComputerSession.discover(owner=app)
+            if not targets:
+                targets = NativeComputerSession.discover(title=app)
+        except Exception as exc:  # noqa: BLE001
+            return f"Error: background window discovery failed: {exc}"
+        if not targets:
+            return f"Error: no background-capable window matched app {app!r}."
+        if len(targets) != 1:
+            return (
+                f"Error: background target is ambiguous ({len(targets)} "
+                "windows matched); provide a unique app/window target."
+            )
+        try:
+            native_session = NativeComputerSession(targets[0], test_mode=False)
+        except Exception as exc:  # noqa: BLE001
+            return f"Error: background session startup failed: {exc}"
+        _resources["native_session"] = native_session
+        try:
+            frontmost = native_session.helper.call("frontmostApp")
+        except Exception as exc:  # noqa: BLE001
+            return f"Error: background helper focus check failed: {exc}"
+        if frontmost.get("bundleId") == "com.apple.loginwindow":
+            return (
+                "Error: the Mac is locked. Friday does not install an authorization "
+                "plug-in or unlock the desktop; unlock it and retry."
+            )
+        if helper_permissions is None:
+            try:
+                helper_permissions = native_session.helper.call("permissions")
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    "Error: FridayComputerHelper permission preflight failed: "
+                    f"{exc}"
+                )
+            missing_permissions = [
+                label
+                for key, label in (
+                    ("screenRecording", "Screen Recording"),
+                    ("accessibility", "Accessibility"),
+                    ("postEvents", "Post Events"),
+                )
+                if helper_permissions.get(key) is not True
+            ]
+            if missing_permissions:
+                return (
+                    "ERROR: FridayComputerHelper is missing macOS permission: "
+                    + ", ".join(missing_permissions)
+                    + ". Open System Settings → Privacy & Security and grant access "
+                    "to the signed FridayComputerHelper application."
+                )
+        origin_x = native_session.target.x
+        origin_y = native_session.target.y
+        log_w = max(1, int(native_session.target.width))
+        log_h = max(1, int(native_session.target.height))
+    else:
+        permissions = permission_snapshot()
+        screen_granted = permissions.screen_recording == PermissionState.GRANTED
+        accessibility_granted = (
+            permissions.accessibility == PermissionState.GRANTED
+        )
+        post_events_granted = permissions.post_events in {
+            PermissionState.GRANTED,
+            PermissionState.UNAVAILABLE,
+        }
+        if permissions.screen_recording == PermissionState.UNAVAILABLE:
+            screen_granted = _can_take_screenshots()
+        if permissions.accessibility == PermissionState.UNAVAILABLE:
+            accessibility_granted = _has_accessibility()
+        if (
+            (not app and not screen_granted)
+            or not accessibility_granted
+            or not post_events_granted
+        ):
+            return "ERROR: " + format_permission_help(permissions)
+        if app:
+            try:
+                from friday.tools import apps as _apps
 
-    log_w, log_h = _logical_screen_size()
+                previous_app = _frontmost_name(_apps.get_frontmost_app())
+                focus_result = _apps.focus_app(app)
+                if str(focus_result).lower().startswith(("error", "failed")):
+                    return f"Error: could not focus target app: {focus_result}"
+                time.sleep(0.6)
+                focused_app = _frontmost_name(_apps.get_frontmost_app())
+                if focused_app.casefold() != app.casefold():
+                    return (
+                        f"Error: target app {app!r} did not become frontmost; "
+                        "no input was sent."
+                    )
+                _resources["foreground_previous_app"] = previous_app
+                _resources["foreground_target_app"] = app
+                helper = NativeComputerHelper()
+                if not helper.available:
+                    return (
+                        "Error: window-scoped foreground capture requires the "
+                        "signed FridayComputerHelper."
+                    )
+                helper_permissions = helper.call("permissions")
+                missing_helper_permissions = [
+                    label
+                    for key, label in (
+                        ("screenRecording", "Screen Recording"),
+                        ("accessibility", "Accessibility"),
+                    )
+                    if helper_permissions.get(key) is not True
+                ]
+                if missing_helper_permissions:
+                    helper.close()
+                    return (
+                        "Error: FridayComputerHelper is missing macOS "
+                        "permission: "
+                        + ", ".join(missing_helper_permissions)
+                    )
+                focus_metadata = helper.call("frontmostApp")
+                focused_title = str(
+                    focus_metadata.get("focusedWindowTitle") or ""
+                )
+                targets = NativeComputerSession.discover(
+                    owner=app, helper=helper
+                )
+                if focused_title:
+                    targets = [
+                        target
+                        for target in targets
+                        if target.title == focused_title
+                    ]
+                if len(targets) != 1:
+                    helper.close()
+                    return (
+                        "Error: foreground window target is ambiguous; "
+                        "no screenshot was captured."
+                    )
+                foreground_observer = NativeComputerSession(
+                    targets[0], helper, test_mode=True
+                )
+                _resources["foreground_helper"] = helper
+                _resources["foreground_observer"] = foreground_observer
+            except Exception as exc:  # noqa: BLE001
+                return f"Error: foreground target setup failed: {exc}"
+        display = main_display()
+        if display is not None:
+            origin_x = display.x
+            origin_y = display.y
+            log_w = int(display.width_points)
+            log_h = int(display.height_points)
+        else:
+            origin_x = 0.0
+            origin_y = 0.0
+            log_w, log_h = _logical_screen_size()
+        if foreground_observer is not None:
+            origin_x = foreground_observer.target.x
+            origin_y = foreground_observer.target.y
+            log_w = max(1, int(foreground_observer.target.width))
+            log_h = max(1, int(foreground_observer.target.height))
 
     def grab_screenshot() -> tuple[str, int, int]:
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as t:
-            shot_path = t.name
-        native_w, native_h = _capture_screenshot(shot_path)
-        sent_w, sent_h = _maybe_downscale_png(shot_path, max_screenshot_width)
-        url = _png_to_data_url(shot_path)
+        nonlocal current_native_observation
+        capture_session = native_session or foreground_observer
+        if capture_session is not None:
+            observation = capture_session.observe(
+                include_screenshot=True, include_ax=False
+            )
+            shot_path = observation.screenshot_path
+            native_w = observation.screenshot_width
+            native_h = observation.screenshot_height
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as t:
+                shot_path = t.name
+            native_w, native_h = _capture_screenshot(shot_path)
         try:
-            os.remove(shot_path)
-        except OSError:
-            pass
-        return url, sent_w or native_w, sent_h or native_h
+            sent_w, sent_h = _maybe_downscale_png(
+                shot_path, max_screenshot_width
+            )
+            url = _png_to_data_url(shot_path)
+            if native_session is not None:
+                current_native_observation = replace(
+                    observation,
+                    screenshot_width=sent_w or native_w,
+                    screenshot_height=sent_h or native_h,
+                )
+            return url, sent_w or native_w, sent_h or native_h
+        finally:
+            try:
+                os.remove(shot_path)
+            except OSError:
+                pass
 
     initial_url, sent_w, sent_h = grab_screenshot()
 
@@ -681,20 +1030,32 @@ def _delegate_ui_task_locked(
     ]
 
     LOGGER.info(
-        "delegate_ui_task start: goal=%r app=%r model=%s screen=%dx%d (sent %dx%d)",
+        "delegate_ui_task start: goal=%r app=%r mode=%s model=%s screen=%dx%d (sent %dx%d)",
         goal[:80],
         app,
+        effective_mode,
         model,
         log_w,
         log_h,
         sent_w,
         sent_h,
     )
+    _emit_progress(
+        "session.started",
+        goal=goal,
+        app=app or "",
+        mode=effective_mode,
+        max_steps=max_steps,
+        screenshot_width=sent_w,
+        screenshot_height=sent_h,
+    )
 
     action_trace: list[str] = []
     last_response: dict[str, Any] | None = None
 
     for step in range(max_steps):
+        from friday.core import execution as _execution
+
         if _CANCEL_EVENT.is_set():
             trace_preview = ", ".join(action_trace[-5:]) or "(no actions yet)"
             LOGGER.warning("delegate_ui_task: cancelled at step %d", step + 1)
@@ -702,11 +1063,15 @@ def _delegate_ui_task_locked(
                 f"delegate_ui_task: CANCELLED by user at step {step + 1}. "
                 f"Last actions: {trace_preview}."
             )
+        if not _execution.CONTROLLER.wait_until_runnable():
+            _emit_progress("session.cancelled", step=step + 1)
+            return f"delegate_ui_task: CANCELLED before step {step + 1}."
         payload: dict[str, Any] = {
             "model": model,
             "tools": tool_block,
             "input": conversation,
             "truncation": "auto",
+            "store": False,
         }
         # Older screenshots in the rolling conversation are now stale UI state;
         # the model's vision tower would still tokenize them every turn. To
@@ -744,32 +1109,169 @@ def _delegate_ui_task_locked(
         if call is None:
             break
 
-        actions = call.get("actions") or ([call.get("action")] if call.get("action") else [])
-        for raw_action in actions:
+        pending_checks = call.get("pending_safety_checks") or []
+        acknowledged_checks: list[dict[str, Any]] = []
+        if pending_checks:
+            check_text = "; ".join(
+                str(
+                    check.get("message")
+                    or check.get("reason")
+                    or check.get("id")
+                    or check
+                )
+                for check in pending_checks
+                if isinstance(check, dict)
+            )
+            _emit_progress(
+                "approval.requested",
+                step=step + 1,
+                checks=pending_checks,
+            )
+            approved, note = _execution.CONTROLLER.request_approval(
+                title="Approve Computer Use action?",
+                reason=check_text or "The computer-use model raised a safety check.",
+                risk="sensitive",
+                target=app or "frontmost app",
+            )
+            if not approved:
+                _emit_progress(
+                    "approval.resolved",
+                    step=step + 1,
+                    approved=False,
+                    note=note,
+                )
+                return (
+                    "delegate_ui_task stopped before executing a safety-checked "
+                    f"action: {note or 'user denied approval'}."
+                )
+            acknowledged_checks = pending_checks
+            _emit_progress(
+                "approval.resolved",
+                step=step + 1,
+                approved=True,
+                note=note,
+            )
+
+        actions = call.get("actions") or (
+            [call.get("action")] if call.get("action") else []
+        )
+        latest_capture: tuple[str, int, int] | None = None
+        for action_index, raw_action in enumerate(actions):
             if not isinstance(raw_action, dict):
                 continue
+            if _CANCEL_EVENT.is_set() or _execution.CONTROLLER.is_stopped():
+                _emit_progress("session.cancelled", step=step + 1)
+                return f"delegate_ui_task: CANCELLED during step {step + 1}."
+            if not _execution.CONTROLLER.wait_until_runnable():
+                _emit_progress("session.cancelled", step=step + 1)
+                return f"delegate_ui_task: CANCELLED during step {step + 1}."
+            _emit_progress(
+                "action.started",
+                step=step + 1,
+                action=raw_action,
+            )
             try:
-                desc = _execute_action(raw_action, scale_x=log_w / sent_w if sent_w else 1.0,
-                                       scale_y=log_h / sent_h if sent_h else 1.0)
+                if native_session is not None:
+                    if current_native_observation is None:
+                        raise RuntimeError(
+                            "Background action has no window observation."
+                        )
+                    outcome = native_session.execute_visual_action(
+                        raw_action,
+                        current_native_observation,
+                        risk="reversible",
+                    )
+                    if not outcome.verified and raw_action.get("type") not in {
+                        "move",
+                        "wait",
+                        "screenshot",
+                    }:
+                        raise RuntimeError(
+                            "Background action could not be verified: "
+                            f"{outcome.verification} Retry this step in foreground mode."
+                        )
+                    desc = (
+                        f"{raw_action.get('type', 'action')}"
+                        f"(background, focus_preserved={outcome.focus_preserved})"
+                    )
+                    latest_capture = grab_screenshot()
+                    _emit_progress(
+                        "observation.captured",
+                        step=step + 1,
+                        action_index=action_index,
+                        screenshot_width=latest_capture[1],
+                        screenshot_height=latest_capture[2],
+                    )
+                else:
+                    if app:
+                        from friday.tools import apps as _apps
+
+                        focused_app = _frontmost_name(
+                            _apps.get_frontmost_app()
+                        )
+                        if focused_app.casefold() != app.casefold():
+                            _execution.CONTROLLER.take_over()
+                            raise RuntimeError(
+                                "Foreground focus changed before input; "
+                                "computer control yielded without dispatch."
+                            )
+                    desc = _execute_action(
+                        raw_action,
+                        scale_x=log_w / sent_w if sent_w else 1.0,
+                        scale_y=log_h / sent_h if sent_h else 1.0,
+                        origin_x=origin_x,
+                        origin_y=origin_y,
+                        logical_width=log_w,
+                        logical_height=log_h,
+                    )
                 action_trace.append(desc)
                 LOGGER.info("  step %d action: %s", step + 1, desc)
+                _emit_progress(
+                    "action.finished",
+                    step=step + 1,
+                    action=raw_action,
+                    summary=desc,
+                    status="ok",
+                )
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("  step %d action failed: %s", step + 1, exc)
                 action_trace.append(f"error({exc})")
+                _emit_progress(
+                    "action.finished",
+                    step=step + 1,
+                    action=raw_action,
+                    summary=str(exc),
+                    status="error",
+                )
+                _emit_progress(
+                    "session.failed",
+                    reason="action_error",
+                    step=step + 1,
+                    error=str(exc),
+                )
+                return (
+                    f"delegate_ui_task action failed at step {step + 1} "
+                    f"({raw_action.get('type', 'unknown')}): {exc}. "
+                    f"Last actions: {action_trace[-5:]}"
+                )
             time.sleep(0.08)
 
-        # Acknowledge safety checks (model surfaces them when a click might be
-        # high-impact; we pass them through — the realtime model still confirms
-        # destructive actions verbally before invoking this tool).
-        ack = call.get("pending_safety_checks") or []
-
         # Take the post-action screenshot and append it as the tool's output.
-        new_url, sent_w, sent_h = grab_screenshot()
+        if latest_capture is None:
+            new_url, sent_w, sent_h = grab_screenshot()
+            _emit_progress(
+                "observation.captured",
+                step=step + 1,
+                screenshot_width=sent_w,
+                screenshot_height=sent_h,
+            )
+        else:
+            new_url, sent_w, sent_h = latest_capture
         conversation.append(
             {
                 "type": "computer_call_output",
                 "call_id": call.get("call_id"),
-                "acknowledged_safety_checks": ack,
+                "acknowledged_safety_checks": acknowledged_checks,
                 "output": {
                     "type": "computer_screenshot",
                     "image_url": new_url,
@@ -778,6 +1280,7 @@ def _delegate_ui_task_locked(
             }
         )
     else:
+        _emit_progress("session.failed", reason="max_steps", max_steps=max_steps)
         return (
             f"delegate_ui_task hit max_steps={max_steps} without finishing. "
             f"Last actions: {action_trace[-5:]}"
@@ -785,11 +1288,31 @@ def _delegate_ui_task_locked(
 
     summary = _extract_assistant_text((last_response or {}).get("output") or [])
     if not summary:
-        summary = "(no narrative — task complete)"
+        _emit_progress(
+            "session.failed",
+            reason="missing_completion_narrative",
+            actions=len(action_trace),
+        )
+        trace_preview = ", ".join(action_trace[:12])
+        return (
+            "delegate_ui_task stopped without a completion narrative; "
+            "task status is unknown."
+            + (f"\n[trace: {trace_preview}]" if trace_preview else "")
+        )
     trace_preview = ", ".join(action_trace[:12])
     if len(action_trace) > 12:
         trace_preview += f", …(+{len(action_trace) - 12} more)"
+    _emit_progress(
+        "session.completed",
+        summary=summary,
+        actions=len(action_trace),
+    )
     return f"{summary}\n[trace: {trace_preview}]"
 
 
-__all__ = ["delegate_ui_task"]
+__all__ = [
+    "cancel_all",
+    "delegate_ui_task",
+    "set_cost_callback",
+    "set_progress_callback",
+]

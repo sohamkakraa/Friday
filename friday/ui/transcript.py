@@ -182,6 +182,10 @@ class TranscriptWidget(QScrollArea):
             self._active_label.setText(self._active_text.strip())
         self._maybe_scroll_to_bottom()
 
+    @property
+    def has_content(self) -> bool:
+        return bool(self._rows or self._active_text)
+
     def finalize_line(self, speaker: str | None = None) -> None:
         """Mark the active bubble as complete so the next delta starts a fresh one."""
         if speaker is not None:
@@ -214,8 +218,8 @@ class TranscriptWidget(QScrollArea):
         label.setWordWrap(True)
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         label.setStyleSheet(
-            "background: rgba(255,255,255,0.04);"
-            "border: 1px solid rgba(255,255,255,0.06);"
+            "background: rgb(24,26,34);"
+            "border: 1px solid rgb(55,59,72);"
             f"color: {theme.TOOL_TEXT_COLOR};"
             f"font-family: {theme.FONT_MONO};"
             f"font-size: {theme.FONT_SIZE_SM}px;"

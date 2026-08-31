@@ -99,6 +99,15 @@ _STATUS_COLORS = {
     "thinking": theme.STATUS_THINKING,
     "speaking": theme.STATUS_SPEAKING,
     "muted": "#ff5f5f",
+    "planning": theme.STATUS_THINKING,
+    "controlling": theme.STATUS_SPEAKING,
+    "background": theme.STATUS_LISTENING,
+    "yielding": theme.STATUS_THINKING,
+    "needs_attention": "#f8c97b",
+    "waiting": theme.STATUS_THINKING,
+    "blocked": "#ff5f5f",
+    "paused": "#f8c97b",
+    "reconnecting": "#f8c97b",
 }
 
 
@@ -148,6 +157,15 @@ _STATUS_LABELS = {
     "thinking": "thinking…",
     "speaking": "speaking",
     "muted": "muted",
+    "planning": "planning…",
+    "controlling": "controlling",
+    "background": "background",
+    "yielding": "yielding",
+    "needs_attention": "needs attention",
+    "waiting": "waiting",
+    "blocked": "blocked",
+    "paused": "paused",
+    "reconnecting": "reconnecting…",
 }
 
 

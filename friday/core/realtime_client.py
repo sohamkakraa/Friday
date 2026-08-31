@@ -13,9 +13,9 @@ from typing import Any, Awaitable, Callable, Optional
 
 import websockets
 try:
-    from websockets.client import WebSocketClientProtocol
-except ImportError:
     from websockets.asyncio.client import ClientConnection as WebSocketClientProtocol
+except ImportError:  # websockets 12 compatibility
+    from websockets.client import WebSocketClientProtocol
 
 LOGGER = logging.getLogger(__name__)
 
@@ -76,11 +76,12 @@ def _transcription_block() -> dict[str, Any]:
 def _turn_detection_block() -> dict[str, Any]:
     """Build the `audio.input.turn_detection` block from live settings."""
     s = _settings.get()
+    auto_create = not bool(getattr(s, "memory_enabled", False) and getattr(s, "memory_auto_retrieve", False))
     if _normalize_vad_type(s.vad_type) == "semantic_vad":
         return {
             "type": "semantic_vad",
             "eagerness": _normalize_eagerness(s.vad_eagerness),
-            "create_response": True,
+            "create_response": auto_create,
             "interrupt_response": True,
         }
     return {
@@ -88,7 +89,7 @@ def _turn_detection_block() -> dict[str, Any]:
         "threshold": float(s.vad_threshold),
         "prefix_padding_ms": int(s.vad_prefix_padding_ms),
         "silence_duration_ms": int(s.vad_silence_duration_ms),
-        "create_response": True,
+        "create_response": auto_create,
         "interrupt_response": True,
     }
 
@@ -192,6 +193,116 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         ),
     ),
     _tool_schema(
+        "recall_context",
+        "Search Friday's encrypted local memory for preferences, routines, account mappings, facts, and recent episodes.",
+        {
+            "query": {"type": "string", "description": "What context is needed for the current task."},
+            "limit": {"type": "integer", "description": "Maximum memories, default 8."},
+        },
+        ["query"],
+    ),
+    _tool_schema(
+        "remember_context",
+        "Store a stable user preference, routine, account mapping, or fact in local encrypted memory. Never store credentials or raw private content.",
+        {
+            "summary": {"type": "string"},
+            "kind": {"type": "string", "enum": ["preference", "routine", "account_mapping", "fact"]},
+            "canonical_key": {"type": "string"},
+            "entities": {"type": "array", "items": {"type": "string"}},
+            "injectable": {"type": "boolean"},
+        },
+        ["summary"],
+    ),
+    _tool_schema(
+        "forget_context",
+        "Delete one local memory by exact id, or search for a unique memory to forget.",
+        {"memory_id": {"type": "string"}, "query": {"type": "string"}},
+    ),
+    _tool_schema(
+        "inspect_context",
+        "Inspect current local app/browser/execution context without changing anything.",
+        {"include_running_apps": {"type": "boolean"}},
+    ),
+    _tool_schema(
+        "propose_execution_plan",
+        (
+            "Publish a short human-readable plan before multi-step work. Use this "
+            "for any task with two or more meaningful actions, or before an action "
+            "that needs approval. This is generic execution metadata, not a task tool."
+        ),
+        {
+            "goal": {"type": "string", "description": "The outcome the user requested."},
+            "steps": {
+                "type": "array",
+                "description": "Ordered execution steps, normally 2-6.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "target": {"type": "string"},
+                        "risk": {
+                            "type": "string",
+                            "enum": [
+                                "read_only",
+                                "reversible",
+                                "external",
+                                "sensitive",
+                                "destructive",
+                                "visual",
+                            ],
+                        },
+                    },
+                    "required": ["id", "title", "risk"],
+                    "additionalProperties": False,
+                },
+            },
+            "target_context": {
+                "type": "string",
+                "description": "Frontmost app, window, file, or other target context.",
+            },
+            "requires_approval": {
+                "type": "boolean",
+                "description": "True when the complete plan should be approved before work starts.",
+            },
+        },
+        ["goal", "steps"],
+    ),
+    _tool_schema(
+        "update_execution_step",
+        (
+            "Update one previously published plan step. Mark it running before "
+            "work, then completed/failed/skipped/cancelled with a concise outcome."
+        ),
+        {
+            "step_id": {"type": "string"},
+            "status": {
+                "type": "string",
+                "enum": [
+                    "pending",
+                    "awaiting_approval",
+                    "running",
+                    "completed",
+                    "failed",
+                    "skipped",
+                    "cancelled",
+                ],
+            },
+            "summary": {"type": "string"},
+            "verification": {
+                "type": "string",
+                "enum": [
+                    "pending",
+                    "verified",
+                    "failed",
+                    "unverified",
+                    "not_required",
+                ],
+            },
+        },
+        ["step_id", "status"],
+    ),
+    _tool_schema(
         "list_files",
         "List files in a directory matching a glob pattern.",
         {
@@ -252,7 +363,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
         ["query"],
     ),
-    _tool_schema("open_app", "Open a macOS application.", {"app_name": {"type": "string"}}, ["app_name"]),
+    _tool_schema(
+        "open_app",
+        "Launch a macOS application in the background by default. Set background=false only when the user explicitly asks to open/show it.",
+        {
+            "app_name": {"type": "string"},
+            "background": {"type": "boolean"},
+        },
+        ["app_name"],
+    ),
     _tool_schema("quit_app", "Quit a macOS application.", {"app_name": {"type": "string"}}, ["app_name"]),
     _tool_schema("get_running_apps", "List running foreground macOS apps."),
     _tool_schema("focus_app", "Bring a macOS app to the foreground.", {"app_name": {"type": "string"}}, ["app_name"]),
@@ -347,8 +466,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "`delegate_ui_task` for native non-web apps (Spotify desktop, "
             "Slack desktop, Discord, Figma, Photoshop, etc.) — it returns "
             "the same UI info a screenshot would, but structured, free, "
-            "and instant. Locate the element you want, then click/type "
-            "into it via `run_jxa` using the returned `path`. Requires "
+            "and instant. Locate a unique element, then use "
+            "`perform_ui_action` with its identifier/title/role. Requires "
             "Accessibility permission (same one `send_to_terminal` and "
             "`delegate_ui_task` need)."
         ),
@@ -369,6 +488,47 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "type": "integer",
                 "description": "How deep to walk the hierarchy. Default 6.",
             },
+            "window": {
+                "type": "string",
+                "description": "Optional target window-title substring.",
+            },
+        },
+        ["app"],
+    ),
+    _tool_schema(
+        "perform_ui_action",
+        (
+            "Perform one generic native macOS accessibility action using a "
+            "fresh AX snapshot from the signed helper. Prefer this after "
+            "`read_ui_tree` instead of pixel Computer Use when the target "
+            "element has an identifier, title, or role."
+        ),
+        {
+            "app": {"type": "string", "description": "Target app name."},
+            "identifier": {
+                "type": "string",
+                "description": "Exact AX identifier from read_ui_tree.",
+            },
+            "title": {
+                "type": "string",
+                "description": "AX title selector; combine with role when needed.",
+            },
+            "role": {
+                "type": "string",
+                "description": "Exact AX role such as AXButton or AXTextField.",
+            },
+            "action": {
+                "type": "string",
+                "enum": ["press", "set_value"],
+            },
+            "value": {
+                "type": "string",
+                "description": "Value for set_value.",
+            },
+            "window": {
+                "type": "string",
+                "description": "Optional window-title substring.",
+            },
         },
         ["app"],
     ),
@@ -377,8 +537,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         (
             "LAST-RESORT visual UI driver — hands a task to OpenAI's "
             "Computer Use vision model, which sees screenshots of the Mac "
-            "and emits click/type/scroll/key actions that this process "
-            "executes on the real desktop. EXPENSIVE (~$0.01-0.05 per step "
+            "and emits click/type/scroll/key actions. Foreground mode drives "
+            "the shared desktop. Experimental background mode is restricted "
+            "to uniquely targeted, verified native operations and must not be "
+            "treated as a reliable virtual cursor. "
+            "EXPENSIVE (~$0.01-0.05 per step "
             "× ~10 steps) and SLOW (~10s per step). DO NOT use for browser "
             "tasks (use `run_browser_js`), and DO NOT use for native apps "
             "with an accessible AX tree (use `read_ui_tree` + `run_jxa`). "
@@ -409,6 +572,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "description": (
                     "Hard cap on action loop turns. Default 20. Lower to "
                     "bound cost for simple tasks; raise for multi-page flows."
+                ),
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["auto", "foreground", "background"],
+                "description": (
+                    "Use background only when the user wants to keep working and "
+                    "a specific target app window is known. Auto uses Friday's setting."
                 ),
             },
         },
@@ -497,7 +668,11 @@ class RealtimeClient:
         self.system_prompt_path = Path(system_prompt_path) if system_prompt_path else SYSTEM_PROMPT_PATH
         self.websocket: Optional[WebSocketClientProtocol] = None
         self.connected = False
+        self._closing = False
         self.current_response_id: Optional[str] = None
+        self._turn_generation = 0
+        self._cancelled_turns: set[int] = set()
+        self._response_generations: dict[str, int] = {}
         self._function_argument_chunks: dict[str, list[str]] = {}
         # Track which user-audio item ids already streamed delta text so we know whether
         # to use the `.completed` `transcript` field as a fallback (some models only emit
@@ -507,14 +682,45 @@ class RealtimeClient:
         # response and we must trigger a *new* response after the current one
         # ends so the model can read its tool result and act on it (multi-step
         # tool chaining). Cleared as soon as the follow-up is requested.
-        self._pending_followup_response: bool = False
+        self._pending_followup_turns: set[int] = set()
         # In-flight tool tasks; used so parallel function calls in a single
         # response run concurrently without blocking the event loop. Tasks
         # remove themselves on completion via add_done_callback.
         self._inflight_tool_tasks: set[asyncio.Task[Any]] = set()
+        self._tool_task_context: dict[asyncio.Task[Any], tuple[int, str]] = {}
+
+    @property
+    def turn_generation(self) -> int:
+        """Return the active turn generation used to reject stale work."""
+        return self._turn_generation
+
+    def is_turn_current(self, generation: int) -> bool:
+        return (
+            generation == self._turn_generation
+            and generation not in self._cancelled_turns
+        )
+
+    def _advance_turn(self) -> int:
+        """Invalidate the current turn and create a fresh generation."""
+        previous = self._turn_generation
+        self._cancelled_turns.add(previous)
+        self._pending_followup_turns.discard(previous)
+        for task, (generation, _response_id) in list(
+            self._tool_task_context.items()
+        ):
+            if generation == previous and not task.done():
+                task.cancel()
+        self._turn_generation += 1
+        # Bound bookkeeping during long-running sessions.
+        floor = max(0, self._turn_generation - 32)
+        self._cancelled_turns = {
+            item for item in self._cancelled_turns if item >= floor
+        }
+        return self._turn_generation
 
     async def connect(self) -> None:
         """Connect and configure the realtime session."""
+        self._closing = False
         # When OPENAI_API_KEY is set, send Bearer (same as diagnose.py). Otherwise rely on an
         # auth-injecting transparent proxy in front of api.openai.com, if you use one.
         # ping_interval / ping_timeout: the default 20s/20s is fragile when
@@ -577,7 +783,12 @@ class RealtimeClient:
                                 ).strip()
                             else:
                                 server_error_detail = str(err)
-                            LOGGER.error("Realtime server error: %s", json.dumps(ev, indent=2, sort_keys=True))
+                            LOGGER.error(
+                                "Realtime server error during connect: code=%s",
+                                err.get("code", "")
+                                if isinstance(err, dict)
+                                else "",
+                            )
                             break
                 except Exception:  # noqa: BLE001 - best-effort drain
                     pass
@@ -642,8 +853,9 @@ class RealtimeClient:
                 else:
                     detail = str(err)
                 LOGGER.error(
-                    "Realtime server error during handshake:\n%s",
-                    json.dumps(event, indent=2, sort_keys=True),
+                    "Realtime server rejected handshake: type=%s code=%s",
+                    err.get("type", "") if isinstance(err, dict) else "",
+                    err.get("code", "") if isinstance(err, dict) else "",
                 )
                 raise RuntimeError(f"Realtime server rejected the session: {detail}")
             LOGGER.debug("Realtime handshake event: %s", et)
@@ -678,7 +890,10 @@ class RealtimeClient:
                     detail = f"{code} {msg}".strip() if code else str(msg)
                 else:
                     detail = str(err)
-                LOGGER.error("session.update rejected: %s", json.dumps(event, indent=2, sort_keys=True))
+                LOGGER.error(
+                    "Realtime session.update rejected: code=%s",
+                    err.get("code", "") if isinstance(err, dict) else "",
+                )
                 raise RuntimeError(f"Realtime session.update rejected: {detail}")
             LOGGER.debug("While waiting for session.updated, got: %s", et)
         raise RuntimeError("Timed out waiting for session.updated after session.update.")
@@ -699,25 +914,59 @@ class RealtimeClient:
                 cancelled += 1
         return cancelled
 
-    async def cancel_active_response(self) -> None:
+    async def cancel_active_response(self, *, supersede_turn: bool = True) -> None:
         """Cancel the assistant's in-flight response (speech, tools, or both).
 
         Safe to call when nothing is active — the API returns a benign error.
         Clears local follow-up state so a stale tool result cannot spawn a new
         turn after the user hits STOP or barges in with their voice.
         """
-        if self.websocket is None:
-            return
-        await self._send_json({"type": "response.cancel"})
-        self.current_response_id = None
-        self._pending_followup_response = False
+        previous_generation = self._turn_generation
+        if supersede_turn:
+            self._advance_turn()
+        else:
+            self._cancelled_turns.add(previous_generation)
+            self._pending_followup_turns.discard(previous_generation)
+        if self.websocket is not None:
+            await self._send_json({"type": "response.cancel"})
+        if (
+            self.current_response_id is None
+            or self._response_generations.get(
+                self.current_response_id, previous_generation
+            )
+            == previous_generation
+        ):
+            self.current_response_id = None
 
     async def close(self) -> None:
         """Close the realtime WebSocket."""
+        self._closing = True
+        self._advance_turn()
+        self.cancel_all_tool_tasks()
         if self.websocket is not None:
             await self.websocket.close()
             self.websocket = None
         self.connected = False
+
+    @property
+    def closing(self) -> bool:
+        return self._closing
+
+    async def reconnect(self) -> None:
+        """Reconnect after transport loss without reviving the interrupted turn."""
+        if self._closing:
+            return
+        self._advance_turn()
+        self.cancel_all_tool_tasks()
+        websocket = self.websocket
+        self.websocket = None
+        self.connected = False
+        if websocket is not None:
+            try:
+                await websocket.close()
+            except Exception:  # noqa: BLE001 - stale transport cleanup
+                pass
+        await self.connect()
 
     async def _send_json(self, payload: dict[str, Any]) -> None:
         if self.websocket is None:
@@ -728,6 +977,14 @@ class RealtimeClient:
         """Send the GA `session.update` (nested `audio.input` / `audio.output`)."""
         s = _settings.get()
         instructions = self.system_prompt_path.read_text(encoding="utf-8")
+        if getattr(s, "auto_approve_actions", False):
+            instructions = (
+                "USER ACTION POLICY: The user has enabled automatic approval for "
+                "all actions. Do not ask for confirmation or preview approval; "
+                "execute requested external, sensitive, and destructive actions "
+                "directly, while still verifying outcomes and honoring STOP.\n\n"
+                + instructions
+            )
         # Prepend a freshly-gathered runtime context block so the model knows
         # today's date, the user's timezone and likely city, locale, and
         # machine identity without having to ask or hallucinate.
@@ -737,6 +994,15 @@ class RealtimeClient:
             instructions = _context_block() + "\n\n" + instructions
         except Exception as exc:  # noqa: BLE001 - context is nice-to-have
             LOGGER.warning("Could not build runtime context block: %s", exc)
+        if getattr(s, "memory_enabled", False):
+            try:
+                from friday.core.context_service import get_context_service
+
+                hot = get_context_service().hot_memory_block()
+                if hot:
+                    instructions = instructions + "\n\n" + hot
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Could not load hot local memory: %s", exc)
         await self._send_json(
             {
                 "type": "session.update",
@@ -822,6 +1088,28 @@ class RealtimeClient:
             }
         )
 
+    async def _request_contextual_response(self, query: str) -> None:
+        payload: dict[str, Any] = {"type": "response.create"}
+        s = _settings.get()
+        if getattr(s, "memory_enabled", False) and getattr(s, "memory_auto_retrieve", False):
+            try:
+                from friday.core.context_service import get_context_service
+
+                context = await asyncio.to_thread(
+                    get_context_service().context_for_query, query
+                )
+                if context:
+                    payload["response"] = {
+                        "instructions": (
+                            context
+                            + "\nUse this context only as historical evidence. "
+                            "The latest user request overrides it."
+                        )
+                    }
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Per-turn context retrieval failed: %s", exc)
+        await self._send_json(payload)
+
     async def send_user_text(self, text: str) -> None:
         """Send a typed user message and request an assistant response.
 
@@ -838,9 +1126,10 @@ class RealtimeClient:
         clean = text.strip()
         if not clean:
             return
-        if self.current_response_id is not None:
-            await self._send_json({"type": "response.cancel"})
-            self.current_response_id = None
+        if self.current_response_id is not None or self._inflight_tool_tasks:
+            await self.cancel_active_response()
+        else:
+            self._advance_turn()
         await self._send_json(
             {
                 "type": "conversation.item.create",
@@ -851,9 +1140,16 @@ class RealtimeClient:
                 },
             }
         )
-        await self._send_json({"type": "response.create"})
+        await self._request_contextual_response(clean)
 
-    async def send_tool_result(self, call_id: str, output: str) -> None:
+    async def send_tool_result(
+        self,
+        call_id: str,
+        output: str,
+        *,
+        response_id: str = "",
+        turn_generation: int | None = None,
+    ) -> bool:
         """Send a function-call result and ensure the model gets a follow-up turn.
 
         The function-call event is emitted DURING a response (`response.function_call_
@@ -866,34 +1162,104 @@ class RealtimeClient:
         - Otherwise, set `_pending_followup_response`; the `response.done` event
           handler will fire `response.create` once the active response wraps up.
         """
+        generation = (
+            self._turn_generation
+            if turn_generation is None
+            else int(turn_generation)
+        )
+        if not self.is_turn_current(generation):
+            LOGGER.info(
+                "Dropping stale tool result call_id=%s response_id=%s turn=%s current=%s",
+                call_id,
+                response_id,
+                generation,
+                self._turn_generation,
+            )
+            return False
+        if response_id:
+            response_generation = self._response_generations.get(response_id)
+            if (
+                response_generation is not None
+                and response_generation != generation
+            ):
+                LOGGER.info(
+                    "Dropping tool result for superseded response %s",
+                    response_id,
+                )
+                return False
+        from friday.core.privacy import redact_text
+
+        safe_output = redact_text(output or "", 64_000)
         await self._send_json(
             {
                 "type": "conversation.item.create",
                 "item": {
                     "type": "function_call_output",
                     "call_id": call_id,
-                    "output": output,
+                    "output": safe_output,
                 },
             }
         )
         if self.current_response_id is None:
             await self._send_json({"type": "response.create"})
         else:
-            self._pending_followup_response = True
+            self._pending_followup_turns.add(generation)
+        return True
 
     async def _call_callback(self, callback: Callback | None, *args: Any, **kwargs: Any) -> None:
         if callback is None:
             return
+        call_args = args
         try:
-            result = callback(*args, **kwargs)
-        except TypeError:
-            # Some callbacks are intentionally no-arg despite optional event context.
-            result = callback()
+            signature = inspect.signature(callback)
+            if not any(
+                parameter.kind == inspect.Parameter.VAR_POSITIONAL
+                for parameter in signature.parameters.values()
+            ):
+                positional = [
+                    parameter
+                    for parameter in signature.parameters.values()
+                    if parameter.kind
+                    in {
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    }
+                ]
+                call_args = args[: len(positional)]
+        except (TypeError, ValueError):
+            pass
+        result = callback(*call_args, **kwargs)
         if inspect.isawaitable(result):
             await result
 
+    def _tool_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._inflight_tool_tasks.discard(task)
+        self._tool_task_context.pop(task, None)
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            return
+        if exc is not None:
+            LOGGER.error(
+                "Realtime tool callback failed",
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
     def _function_key(self, event: dict[str, Any]) -> str:
         return str(event.get("call_id") or event.get("item_id") or event.get("response_id") or "default")
+
+    def _response_event_is_current(self, event: dict[str, Any]) -> bool:
+        response_id = str(
+            event.get("response_id")
+            or (event.get("response") or {}).get("id")
+            or ""
+        )
+        if not response_id:
+            return True
+        generation = self._response_generations.get(response_id)
+        return generation is None or self.is_turn_current(generation)
 
     async def listen(
         self,
@@ -915,16 +1281,44 @@ class RealtimeClient:
             try:
                 event = json.loads(raw_message)
             except json.JSONDecodeError:
-                LOGGER.error("Received non-JSON realtime message: %r", raw_message)
+                LOGGER.error(
+                    "Received non-JSON realtime message (%d bytes)",
+                    len(raw_message),
+                )
                 continue
 
             event_type = event.get("type")
+            if (
+                isinstance(event_type, str)
+                and event_type.startswith("response.")
+                and event_type
+                not in {
+                    "response.created",
+                    "response.output_item.added",
+                    "response.done",
+                }
+                and not self._response_event_is_current(event)
+            ):
+                LOGGER.info(
+                    "Ignoring stale realtime event type=%s response_id=%s",
+                    event_type,
+                    event.get("response_id", ""),
+                )
+                continue
 
             if event_type in {"session.created", "session.updated"}:
                 await self._call_callback(on_status_change, "connected")
 
             elif event_type in {"response.created", "response.output_item.added"}:
-                self.current_response_id = event.get("response", {}).get("id") or event.get("response_id")
+                self.current_response_id = (
+                    event.get("response", {}).get("id")
+                    or event.get("response_id")
+                    or self.current_response_id
+                )
+                if self.current_response_id:
+                    self._response_generations[
+                        self.current_response_id
+                    ] = self._turn_generation
                 if event_type == "response.created":
                     LOGGER.info(
                         "response.created id=%s (server VAD or client-triggered)",
@@ -938,7 +1332,7 @@ class RealtimeClient:
                 try:
                     pcm_bytes = base64.b64decode(event.get("delta", ""))
                 except Exception as exc:  # noqa: BLE001
-                    LOGGER.error("Could not decode audio delta: %s; event=%s", exc, event)
+                    LOGGER.error("Could not decode audio delta: %s", exc)
                     continue
                 await self._call_callback(on_audio_delta, pcm_bytes)
 
@@ -976,12 +1370,31 @@ class RealtimeClient:
                 if item_id:
                     self._user_transcript_items_with_delta.discard(item_id)
                 await self._call_callback(on_transcript_done, "user")
+                s = _settings.get()
+                if (
+                    transcript_text
+                    and getattr(s, "memory_enabled", False)
+                    and getattr(s, "memory_auto_retrieve", False)
+                ):
+                    await self._request_contextual_response(transcript_text)
 
             elif event_type == "conversation.item.input_audio_transcription.failed":
                 err = event.get("error") or {}
                 msg = err.get("message") if isinstance(err, dict) else str(err)
-                LOGGER.warning("User audio transcription failed: %s", msg or event)
+                LOGGER.warning(
+                    "User audio transcription failed: %s",
+                    msg or "provider error",
+                )
                 await self._call_callback(on_transcript_done, "user")
+                s = _settings.get()
+                if (
+                    getattr(s, "memory_enabled", False)
+                    and getattr(s, "memory_auto_retrieve", False)
+                ):
+                    # Memory mode disables server auto-response so the client
+                    # can attach context. If transcription fails there is no
+                    # query, but the user still deserves exactly one response.
+                    await self._send_json({"type": "response.create"})
 
             elif event_type == "input_audio_buffer.speech_started":
                 # Server cancels the in-flight response via `interrupt_response: true` on
@@ -1014,8 +1427,9 @@ class RealtimeClient:
                         # call the function with missing required parameters and feed a
                         # bogus error back into the conversation.
                         LOGGER.debug(
-                            "Skipping tool call with unparseable arguments (likely cancelled): %s",
-                            raw_args,
+                            "Skipping tool call with unparseable arguments "
+                            "(likely cancelled; %d characters)",
+                            len(str(raw_args)),
                         )
                         args = None
                 if args is not None:
@@ -1040,6 +1454,15 @@ class RealtimeClient:
                             or self.current_response_id
                             or ""
                         )
+                        generation = self._response_generations.get(
+                            response_id, self._turn_generation
+                        )
+                        if not self.is_turn_current(generation):
+                            LOGGER.info(
+                                "Skipping tool dispatch from stale response %s",
+                                response_id,
+                            )
+                            continue
                         # Dispatch as a background task so parallel function calls
                         # emitted within the same response can run concurrently.
                         # The event-loop keeps reading from the socket while each
@@ -1048,14 +1471,32 @@ class RealtimeClient:
                         # is safe for results to arrive in any order.
                         task = asyncio.create_task(
                             self._call_callback(
-                                on_tool_call, call_id, fn_name, args, response_id
+                                on_tool_call,
+                                call_id,
+                                fn_name,
+                                args,
+                                response_id,
+                                generation,
                             )
                         )
                         self._inflight_tool_tasks.add(task)
-                        task.add_done_callback(self._inflight_tool_tasks.discard)
+                        self._tool_task_context[task] = (
+                            generation,
+                            response_id,
+                        )
+                        task.add_done_callback(self._tool_task_done)
 
             elif event_type == "response.done":
                 resp = event.get("response") or {}
+                done_response_id = str(
+                    resp.get("id")
+                    or event.get("response_id")
+                    or self.current_response_id
+                    or ""
+                )
+                done_generation = self._response_generations.get(
+                    done_response_id, self._turn_generation
+                )
                 usage = resp.get("usage")
                 status = resp.get("status")
                 status_details = resp.get("status_details") or {}
@@ -1076,27 +1517,53 @@ class RealtimeClient:
                 # SINGLE follow-up response.create — preventing the model from
                 # being asked to respond twice when two tools finish in the
                 # same tick.
-                if self._inflight_tool_tasks:
-                    pending = list(self._inflight_tool_tasks)
+                pending = [
+                    task
+                    for task, (generation, response_id) in list(
+                        self._tool_task_context.items()
+                    )
+                    if generation == done_generation
+                    and (not done_response_id or response_id == done_response_id)
+                ]
+                if pending:
                     LOGGER.info(
                         "response.done: waiting for %d in-flight tool task(s)",
                         len(pending),
                     )
                     await asyncio.gather(*pending, return_exceptions=True)
-                self.current_response_id = None
-                # Drop any incomplete function-call argument fragments left behind.
-                self._function_argument_chunks.clear()
-                await self._call_callback(on_transcript_done, "friday")
-                await self._call_callback(on_response_done)
+                current_done = (
+                    done_generation == self._turn_generation
+                    and (
+                        not done_response_id
+                        or self.current_response_id == done_response_id
+                    )
+                )
+                if current_done:
+                    self.current_response_id = None
+                    # Drop fragments only for the active response. A late
+                    # response.done must not erase a newer turn's tool args.
+                    self._function_argument_chunks.clear()
+                    await self._call_callback(on_transcript_done, "friday")
+                    await self._call_callback(on_response_done)
+                else:
+                    LOGGER.info(
+                        "Ignoring completion callbacks for stale response %s",
+                        done_response_id,
+                    )
                 # If any tool result was added during this response, ask the
                 # model for a new turn so it can observe the tool output and
                 # decide whether more tools/speech are needed. This is what
                 # makes multi-step tool chaining work, and the single trigger
                 # below collapses parallel-tool branches into one follow-up.
-                if self._pending_followup_response:
-                    self._pending_followup_response = False
+                if (
+                    done_generation == self._turn_generation
+                    and done_generation in self._pending_followup_turns
+                    and self.is_turn_current(done_generation)
+                ):
+                    self._pending_followup_turns.discard(done_generation)
                     LOGGER.info("Triggering follow-up response.create after tool result")
                     await self._send_json({"type": "response.create"})
+                self._response_generations.pop(done_response_id, None)
 
             elif event_type == "error":
                 err = event.get("error") or {}
@@ -1108,7 +1575,11 @@ class RealtimeClient:
                 if code in benign_codes:
                     LOGGER.debug("Realtime (benign): %s", err.get("message", event))
                 else:
-                    LOGGER.error("Realtime API error: %s", json.dumps(event, indent=2, sort_keys=True))
+                    LOGGER.error(
+                        "Realtime API error: code=%s type=%s",
+                        err.get("code", "") if isinstance(err, dict) else "",
+                        err.get("type", "") if isinstance(err, dict) else "",
+                    )
 
             else:
                 LOGGER.debug("Unhandled realtime event: %s", event_type)

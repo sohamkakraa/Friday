@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>Friday</string>
+    <key>CFBundleIdentifier</key>
+    <string>ai.prosus.friday.native</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Friday</string>
+    <key>CFBundleDisplayName</key>
+    <string>Friday</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Friday listens after its local wake word or Right Option push-to-talk so it can carry out your spoken request.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Friday captures only the screen or target window needed to observe and verify a task.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Friday uses Apple Events when an application exposes a supported generic scripting interface.</string>
+</dict>
+</plist>

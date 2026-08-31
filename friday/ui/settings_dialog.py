@@ -41,7 +41,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 _VOICES = ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"]
-_REALTIME_MODELS = ["gpt-realtime-2", "gpt-realtime", "gpt-realtime-mini"]
+_REALTIME_MODELS = ["gpt-realtime-2.1", "gpt-realtime-2", "gpt-realtime-mini"]
 _TRANSCRIPTION_MODELS = [
     "gpt-realtime-whisper",
     "gpt-4o-mini-transcribe",
@@ -86,6 +86,8 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
         tabs = QTabWidget()
         tabs.addTab(self._build_voice_tab(), "Voice")
         tabs.addTab(self._build_model_tab(), "Model")
+        tabs.addTab(self._build_computer_tab(), "Computer")
+        tabs.addTab(self._build_memory_tab(), "Memory")
         tabs.addTab(self._build_pricing_tab(), "Pricing")
         root.addWidget(tabs, 1)
 
@@ -213,6 +215,65 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
 
         return w
 
+    def _build_memory_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        self.memory_enabled_check = QCheckBox("Enable encrypted local memory")
+        self.memory_summary_check = QCheckBox("Keep redacted content summaries")
+        self.memory_personal_check = QCheckBox("Allow selected personal summaries in model context")
+        self.memory_auto_check = QCheckBox("Retrieve relevant context before each response")
+        self.allow_all_capabilities_check = QCheckBox(
+            "Trusted mode: grant capability requests automatically"
+        )
+        self.auto_approve_actions_check = QCheckBox(
+            "Trusted mode: auto-approve non-destructive actions"
+        )
+        self.auto_approve_actions_check.setToolTip(
+            "Skips Friday approval prompts for reversible, external, visual, "
+            "and sensitive actions. Destructive actions still require approval."
+        )
+        self.memory_retention_spin = QSpinBox()
+        self.memory_retention_spin.setRange(1, 365)
+        self.memory_retention_spin.setSuffix(" days")
+        self.memory_budget_spin = QSpinBox()
+        self.memory_budget_spin.setRange(500, 16000)
+        self.memory_budget_spin.setSuffix(" chars")
+        form.addRow(self.memory_enabled_check)
+        form.addRow("Episode retention", self.memory_retention_spin)
+        form.addRow("Per-turn memory budget", self.memory_budget_spin)
+        form.addRow(self.memory_summary_check)
+        form.addRow(self.memory_personal_check)
+        form.addRow(self.memory_auto_check)
+        form.addRow(self.allow_all_capabilities_check)
+        form.addRow(self.auto_approve_actions_check)
+        return w
+
+    def _build_computer_tab(self) -> QWidget:
+        w = QWidget()
+        form = QFormLayout(w)
+        form.setSpacing(8)
+        warning = QLabel(
+            "Background mode uses a pinned private SkyLight backend and is "
+            "intended only for managed internal pilots. Unverified actions "
+            "fall back to supervised foreground control."
+        )
+        warning.setWordWrap(True)
+        form.addRow(warning)
+        self.computer_model_edit = QLineEdit()
+        form.addRow("Computer-use model", self.computer_model_edit)
+        self.computer_mode_combo = QComboBox()
+        self.computer_mode_combo.addItems(["foreground", "background"])
+        form.addRow("Default mode", self.computer_mode_combo)
+        self.computer_steps_spin = QSpinBox()
+        self.computer_steps_spin.setRange(1, 50)
+        form.addRow("Maximum steps", self.computer_steps_spin)
+        self.computer_width_spin = QSpinBox()
+        self.computer_width_spin.setRange(640, 2048)
+        self.computer_width_spin.setSingleStep(64)
+        self.computer_width_spin.setSuffix(" px")
+        form.addRow("Screenshot width cap", self.computer_width_spin)
+        return w
+
     def _build_pricing_tab(self) -> QWidget:
         w = QWidget()
         form = QFormLayout(w)
@@ -277,6 +338,22 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
         self.transcription_language_combo.setCurrentText(s.transcription_language)
         self.share_ip_location_check.setChecked(bool(s.share_ip_location))
         self.mirror_search_check.setChecked(bool(s.mirror_search_to_browser))
+        self.computer_model_edit.setText(s.computer_use_model)
+        self.computer_mode_combo.setCurrentText(s.computer_use_mode)
+        self.computer_steps_spin.setValue(int(s.computer_use_max_steps))
+        self.computer_width_spin.setValue(int(s.computer_use_screenshot_width))
+        self.memory_enabled_check.setChecked(bool(s.memory_enabled))
+        self.memory_retention_spin.setValue(int(s.memory_retention_days))
+        self.memory_budget_spin.setValue(int(s.memory_prompt_budget))
+        self.memory_summary_check.setChecked(bool(s.memory_capture_summaries))
+        self.memory_personal_check.setChecked(bool(s.memory_inject_personal))
+        self.memory_auto_check.setChecked(bool(s.memory_auto_retrieve))
+        self.allow_all_capabilities_check.setChecked(
+            bool(s.allow_all_capabilities)
+        )
+        self.auto_approve_actions_check.setChecked(
+            bool(s.auto_approve_actions)
+        )
 
         # Pricing tab
         self.price_audio_in_spin.setValue(s.price_audio_in)
@@ -331,6 +408,22 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
             "transcription_language": self.transcription_language_combo.currentText().strip(),
             "share_ip_location": bool(self.share_ip_location_check.isChecked()),
             "mirror_search_to_browser": bool(self.mirror_search_check.isChecked()),
+            "computer_use_model": self.computer_model_edit.text().strip(),
+            "computer_use_mode": self.computer_mode_combo.currentText().strip(),
+            "computer_use_max_steps": int(self.computer_steps_spin.value()),
+            "computer_use_screenshot_width": int(self.computer_width_spin.value()),
+            "memory_enabled": bool(self.memory_enabled_check.isChecked()),
+            "memory_retention_days": int(self.memory_retention_spin.value()),
+            "memory_prompt_budget": int(self.memory_budget_spin.value()),
+            "memory_capture_summaries": bool(self.memory_summary_check.isChecked()),
+            "memory_inject_personal": bool(self.memory_personal_check.isChecked()),
+            "memory_auto_retrieve": bool(self.memory_auto_check.isChecked()),
+            "allow_all_capabilities": bool(
+                self.allow_all_capabilities_check.isChecked()
+            ),
+            "auto_approve_actions": bool(
+                self.auto_approve_actions_check.isChecked()
+            ),
             "price_audio_in": float(self.price_audio_in_spin.value()),
             "price_audio_in_cached": float(self.price_audio_in_cached_spin.value()),
             "price_audio_out": float(self.price_audio_out_spin.value()),
@@ -377,6 +470,18 @@ class SettingsDialog(QDialog):  # type: ignore[misc]
                 "transcription_language",
                 "share_ip_location",
                 "mirror_search_to_browser",
+                "computer_use_model",
+                "computer_use_mode",
+                "computer_use_max_steps",
+                "computer_use_screenshot_width",
+                "memory_enabled",
+                "memory_retention_days",
+                "memory_prompt_budget",
+                "memory_capture_summaries",
+                "memory_inject_personal",
+                "memory_auto_retrieve",
+                "allow_all_capabilities",
+                "auto_approve_actions",
                 "price_audio_in",
                 "price_audio_in_cached",
                 "price_audio_out",

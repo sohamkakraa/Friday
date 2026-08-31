@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: macos-14
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install audio system dependency
+        run: brew install portaudio
+      - name: Install locked-range dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt
+      - name: Compile Python sources
+        run: python -m compileall -q friday main.py scripts tests
+      - name: Lint
+        run: ruff check friday main.py scripts tests
+      - name: Test hermetic suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: pytest -q -m "not live and not macos_integration"
+      - name: Audit dependencies
+        run: >-
+          pip-audit -r requirements.lock --no-deps --disable-pip
+          --vulnerability-service osv --timeout 60 --progress-spinner off
+
+  swift:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: native/FridayElectronFixture/package-lock.json
+      - name: Validate native metadata
+        run: >-
+          plutil -lint
+          native/FridayApp/Info.plist
+          native/FridayApp/Friday.entitlements
+          native/FridaySwiftUIFixture/Info.plist
+      - name: Test native Friday
+        run: swift test --package-path native/FridayApp
+      - name: Build native Friday app bundle
+        env:
+          FRIDAY_NATIVE_CONFIGURATION: debug
+        run: native/FridayApp/build_app.sh
+      - name: Build native helper
+        run: swift build -c release --package-path native/FridayComputerHelper
+      - name: Build AppKit and SwiftUI fixtures
+        run: |
+          swift build -c release --package-path native/ComputerUseFixture
+          swift build -c release --package-path native/FridaySwiftUIFixture
+      - name: Install and audit Electron fixture
+        run: |
+          npm --prefix native/FridayElectronFixture ci
+          npm --prefix native/FridayElectronFixture audit
+      - name: Package Electron fixture
+        run: npm --prefix native/FridayElectronFixture run build
+      - name: Check native patch formatting
+        run: git diff --check

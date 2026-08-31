@@ -143,6 +143,10 @@ class ToolHistoryDialog(QDialog):  # type: ignore[misc]
     def _on_clear(self) -> None:
         tool_history.LOG.clear()
 
+    def closeEvent(self, event) -> None:  # noqa: N802
+        tool_history.LOG.unsubscribe(self._schedule_rebuild)
+        super().closeEvent(event)
+
     def _rebuild(self) -> None:
         entries = tool_history.LOG.snapshot()
 

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import subprocess
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
+
+from friday.core.process_supervisor import SUPERVISOR
 
 
 def _run_osascript(script: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False)
+    return SUPERVISOR.run(["osascript", "-e", script], timeout=15)
 
 
 def _escape_applescript(value: str) -> str:
@@ -16,6 +18,9 @@ def _escape_applescript(value: str) -> str:
 
 def open_url(url: str, browser: str = "Safari") -> str:
     """Open a URL in Safari or another browser supporting AppleScript open location."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return "Error: open_url requires a public http(s) URL."
     safe_browser = _escape_applescript(browser)
     safe_url = _escape_applescript(url)
     script = f'tell application "{safe_browser}" to open location "{safe_url}"'

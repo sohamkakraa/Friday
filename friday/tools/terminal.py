@@ -16,11 +16,11 @@ from __future__ import annotations
 
 import subprocess
 
+from friday.core.process_supervisor import SUPERVISOR
+
 
 def _run_osascript(script: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["osascript", "-e", script], capture_output=True, text=True, check=False
-    )
+    return SUPERVISOR.run(["osascript", "-e", script], timeout=20)
 
 
 def _escape_applescript(value: str) -> str:

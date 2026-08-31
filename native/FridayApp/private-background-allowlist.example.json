@@ -1,0 +1,12 @@
+[
+  {
+    "macOSPrefix": "Version 26.",
+    "bundleID": "ai.prosus.FridayComputerUseFixture",
+    "capabilities": [
+      "foreground_click",
+      "foreground_type",
+      "foreground_key",
+      "background_scroll"
+    ]
+  }
+]

@@ -4,21 +4,27 @@ from __future__ import annotations
 
 import subprocess
 
+from friday.core.process_supervisor import SUPERVISOR
+
 
 def _run_osascript(script: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["osascript", "-e", script], capture_output=True, text=True, check=False)
+    return SUPERVISOR.run(["osascript", "-e", script], timeout=15)
 
 
 def _escape_applescript(value: str) -> str:
     return value.replace('\\', '\\\\').replace('"', '\\"')
 
 
-def open_app(app_name: str) -> str:
-    """Launch a macOS application."""
-    result = subprocess.run(["open", "-a", app_name], capture_output=True, text=True, check=False)
+def open_app(app_name: str, background: bool = True) -> str:
+    """Launch a macOS application, hidden from focus by default."""
+    command = ["open"]
+    if background:
+        command.append("-g")
+    command += ["-a", app_name]
+    result = SUPERVISOR.run(command, timeout=15)
     if result.returncode != 0:
         return f"Failed to open {app_name}: {result.stderr.strip() or result.stdout.strip()}"
-    return f"Opened {app_name}."
+    return f"Opened {app_name}{' in background' if background else ''}."
 
 
 def quit_app(app_name: str) -> str:
